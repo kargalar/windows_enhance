@@ -44,6 +44,7 @@ public partial class MainWindow
 
     private void BeginPageNavigation()
     {
+        CancelShortcutCapture();
         _pageReady = false;
         _deferPanels = false;
         _inspectedModules.Clear();
@@ -88,9 +89,14 @@ public partial class MainWindow
                         case "setting.update": await UpdateSetting(payload); break;
                         case "setting.execute": ExecuteSetting(payload); break;
                         case "module.command": ExecutePanelCommand(payload); break;
-                        case "shortcut.capture-begin": BeginShortcutCapture(); break;
-                        case "shortcut.capture-end": EndShortcutCapture(); break;
-                        case "shortcut.record-begin": BeginShortcutRecording(); break;
+                        case "shortcut.capture-begin": BeginShortcutCapture(payload.GetProperty("id").GetInt32()); break;
+                        case "shortcut.capture-end":
+                            if (_shortcutCaptureId == payload.GetProperty("id").GetInt32()) EndShortcutCapture();
+                            break;
+                        case "shortcut.record-begin":
+                            BeginShortcutRecording(payload.GetProperty("id").GetInt32(),
+                                payload.GetProperty("allowMouse").GetBoolean(), payload.GetProperty("allowWheel").GetBoolean());
+                            break;
                         case "appearance.update": UpdateAppearance(payload); break;
                         case "system.openLogs": await OpenLogs(); break;
                         case "system.openData": OpenData(); break;
@@ -148,6 +154,7 @@ public partial class MainWindow
         {
             id = module.Id, name = module.Name, category = module.Category,
             description = module.Description, warning = module.Warning, isActive = module.IsActive,
+            windowsIntegration = ModuleWindowsIntegration.For(module.Id),
             error, panel, panelAvailable, panelLoaded, panelError,
             settings = module.Settings.Select(setting => new
             {

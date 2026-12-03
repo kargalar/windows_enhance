@@ -74,6 +74,13 @@ test('recorded key commits its new value immediately; cancel never restarts reco
     await click(view.container.querySelector('button'));
     assert.equal(view.container.querySelector('input').readOnly, false);
     assert.equal(view.container.querySelector('input').value, 'Ctrl+Alt+J');
+    await click(view.container.querySelector('button'));
+    await key(view.container.querySelector('input'), 'Escape', 'Escape', { altKey: true });
+    assert.deepEqual(saved, ['Ctrl+Alt+J', 'Alt+Escape']);
+    await click(view.container.querySelector('button'));
+    await key(view.container.querySelector('input'), 'Escape', 'Escape');
+    assert.equal(view.container.querySelector('input').readOnly, false);
+    assert.deepEqual(saved, ['Ctrl+Alt+J', 'Alt+Escape']);
   } finally { await view.close(); }
 });
 
@@ -142,7 +149,7 @@ test('system shortcuts save the selected power action and appear in keyboard nav
     state: { kind: 'shortcut-actions', capturing: false, actions: [{ id: 'shutdown', name: 'Bilgisayarı kapat' }, { id: 'restart', name: 'Bilgisayarı yeniden başlat' }], rules: [rule] },
     command: (action, data) => sent.push({ action, data }) }));
   try {
-    assert.match(view.container.textContent, /seçilen işlemi doğrudan başlatır/);
+    assert.match(view.container.textContent, /Ctrl\+Esc.*Görev Yöneticisi.*Alt\+Esc.*Komut İstemi/);
     const select = view.container.querySelector('select');
     await act(async () => { select.value = 'restart'; select.dispatchEvent(new window.Event('change', { bubbles: true })); });
     await click(view.container.querySelector('input[type="checkbox"]'));
@@ -406,7 +413,7 @@ test('native recorder commits Windows and side mouse chords without a browser ke
     const saved = [], messages = [];
     const listeners = new Set();
     window.chrome = { webview: {
-      postMessage(message) { messages.push(message.command); },
+      postMessage(message) { messages.push(message); },
       addEventListener(type, handler) { listeners.add(handler); },
       removeEventListener(type, handler) { listeners.delete(handler); },
     } };
@@ -417,14 +424,51 @@ test('native recorder commits Windows and side mouse chords without a browser ke
     const view = await mount(h(Harness));
     try {
       await click(view.container.querySelector('button'));
-      assert.ok(messages.includes('shortcut.record-begin'));
-      await act(async () => { for (const listener of listeners) listener({ data: { type: 'shortcut-recorded', shortcut } }); });
+      const request = messages.find(message => message.command === 'shortcut.record-begin');
+      assert.ok(request.payload.allowMouse && request.payload.allowWheel);
+      await act(async () => { for (const listener of listeners) listener({ data: { type: 'shortcut-recorded', id: request.payload.id, shortcut } }); });
       assert.deepEqual(saved, [shortcut]);
       assert.equal(view.container.querySelector('input').value, shortcut);
-      assert.equal(messages.at(-1), 'shortcut.capture-end');
+      assert.deepEqual(messages.at(-1), { command: 'shortcut.capture-end', payload: { id: request.payload.id } });
     } finally { await view.close(); }
     assert.equal(listeners.size, 0);
   }
+});
+
+test('late recorder results cannot save into another field and host cancellation ends manual editing', async () => {
+  const messages = [], saved = [], capture = [];
+  const bridge = new window.EventTarget();
+  bridge.postMessage = message => messages.push(message);
+  window.chrome = { webview: bridge };
+  const view = await mount(h('div', null, ...['Keyboard', 'Wheel'].map(label => h(ShortcutField, {
+    key: label, value: 'Ctrl+Space', label, allowWheel: label === 'Wheel', onChange() {},
+    onCommit: value => saved.push([label, value]), onCapture: active => capture.push([label, active]),
+  }))));
+  async function result(id, shortcut) {
+    await act(async () => bridge.dispatchEvent(new window.MessageEvent('message', { data: { type: 'shortcut-recorded', id, shortcut } })));
+  }
+  try {
+    const [first, second] = view.container.querySelectorAll('button');
+    await click(first);
+    const old = messages.at(-1).payload;
+    assert.deepEqual(old, { id: old.id, allowMouse: false, allowWheel: false });
+    await click(second);
+    const current = messages.at(-1).payload;
+    assert.deepEqual(current, { id: current.id, allowMouse: false, allowWheel: true });
+    assert.notEqual(current.id, old.id);
+    await result(old.id, 'Win+D');
+    assert.deepEqual(saved, []);
+    const input = view.container.querySelector('[aria-label="Wheel"]');
+    await act(async () => input.dispatchEvent(new window.WheelEvent('wheel', { bubbles: true, deltaX: 120 })));
+    assert.equal(input.readOnly, true);
+    await result(current.id, 'Alt+WheelUp');
+    assert.deepEqual(saved, [['Wheel', 'Alt+WheelUp']]);
+    await type(input, 'Ctrl+F7');
+    const edit = messages.at(-1).payload.id;
+    await result(edit, '');
+    assert.deepEqual(capture.at(-1), ['Wheel', false]);
+    assert.deepEqual(messages.at(-1), { command: 'shortcut.capture-end', payload: { id: edit } });
+  } finally { await view.close(); }
 });
 
 test('module families preserve all modules and their independent identities', async () => {

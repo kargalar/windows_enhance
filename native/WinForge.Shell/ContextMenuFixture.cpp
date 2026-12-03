@@ -158,7 +158,8 @@ int wmain(int argc, wchar_t** argv) {
     try {
         SeparatorAndPathChecks();
         PowerCascadeChecks();
-        Check(WinForgeMenu::Canonical(L"Masa\u00fcst\u00fc k\u0131sayolu olu\u015ftur") == L"prepared:desktop-shortcut", "Prepared shortcut catalog identity remains stable");
+        Check(WinForgeMenu::Canonical(L"K\u0131sayolu masa\u00fcst\u00fcne g\u00f6nder") == L"prepared:desktop-shortcut" &&
+              WinForgeMenu::Canonical(L"Masa\u00fcst\u00fc k\u0131sayolu olu\u015ftur") == L"prepared:desktop-shortcut", "Both shortcut labels resolve to the same catalog identity");
         Check(WinForgeMenu::Canonical(L"Dosyay\u0131 / k\u0131sayolu gizle veya g\u00f6ster") == L"prepared:toggle-hidden", "Prepared visibility catalog identity remains stable");
         Check(WinForgeMenu::Canonical(L"Klas\u00f6r simgesini de\u011fi\u015ftir") == L"prepared:folder-icon", "Prepared folder icon catalog identity remains stable");
         Check(WinForgeMenu::Canonical(L"Gizli \u00f6\u011feleri g\u00f6ster / gizle") == L"prepared:hidden-items", "Hidden items catalog identity remains stable");

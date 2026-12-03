@@ -1,4 +1,5 @@
 using Microsoft.Win32;
+using System.Text.Json;
 using WinForge.Core;
 
 namespace WinForge.Modules.Extras;
@@ -47,12 +48,25 @@ internal sealed class RegSnapshot
     private readonly string _key;
     private readonly string _name;
     private readonly object? _value;
+    private readonly string? _backupKey;
 
-    public RegSnapshot(string key, string name)
+    public RegSnapshot(string key, string name, string? backupKey = null)
     {
         _key = key;
         _name = name;
-        _value = Reg.ReadValue(key, name);
+        _backupKey = backupKey;
+        if (backupKey is not null && Reg.ReadValue(backupKey, name) is string backup)
+        {
+            var original = JsonSerializer.Deserialize<RegistryValue>(backup)
+                ?? throw new InvalidOperationException("Windows ayar yedeği okunamadı.");
+            _value = original.Number is { } number ? number : original.Text;
+        }
+        else
+        {
+            _value = Reg.ReadValue(key, name);
+            if (backupKey is not null)
+                Reg.WriteString(backupKey, name, JsonSerializer.Serialize(new RegistryValue(_value as int?, _value as string)));
+        }
     }
 
     public void Restore()
@@ -69,5 +83,8 @@ internal sealed class RegSnapshot
                 Reg.DeleteValue(_key, _name);
                 break;
         }
+        if (_backupKey is not null) Reg.DeleteValue(_backupKey, _name);
     }
+
+    private sealed record RegistryValue(int? Number, string? Text);
 }

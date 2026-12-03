@@ -5,6 +5,7 @@ namespace WinForge.Modules.Extras;
 public sealed class SearchTweaksModule : IModuleComponent
 {
     private const string Search = @"Software\Microsoft\Windows\CurrentVersion\Search";
+    private const string BackupKey = @"Software\WinForge\StartSettings\Original\Search";
 
     private IModuleContext? _context;
     private RegSnapshot[] _originals = Array.Empty<RegSnapshot>();
@@ -48,9 +49,9 @@ public sealed class SearchTweaksModule : IModuleComponent
     {
         _originals = new[]
         {
-            new RegSnapshot(Search, "BingSearchEnabled"),
-            new RegSnapshot(Search, "SearchHighlightsEnabled"),
-            new RegSnapshot(Search, "IsDynamicSearchBoxEnabled")
+            new RegSnapshot(Search, "BingSearchEnabled", BackupKey),
+            new RegSnapshot(Search, "SearchHighlightsEnabled", BackupKey),
+            new RegSnapshot(Search, "IsDynamicSearchBoxEnabled", BackupKey)
         };
 
         IsActive = true;

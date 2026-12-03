@@ -19,9 +19,14 @@ internal static class ClipboardHistoryImage
     {
         var bitmap = snapshot.Png is { } png ? Decode(png) : snapshot.Bitmap;
         if (bitmap is null) return null;
+        return new(snapshot.Png ?? Encode(bitmap), CreateThumbnail(bitmap), bitmap.PixelWidth, bitmap.PixelHeight);
+    }
+
+    internal static byte[] CreateThumbnail(BitmapSource bitmap)
+    {
         var scale = Math.Min(1, Math.Min(192d / bitmap.PixelWidth, 120d / bitmap.PixelHeight));
         BitmapSource thumbnail = scale < 1 ? new TransformedBitmap(bitmap, new ScaleTransform(scale, scale)) : bitmap;
-        return new(snapshot.Png ?? Encode(bitmap), Encode(thumbnail), bitmap.PixelWidth, bitmap.PixelHeight);
+        return Encode(thumbnail);
     }
 
     internal static BitmapSource Decode(byte[] png)
@@ -84,6 +89,8 @@ internal sealed class ClipboardHistoryMonitor : IDisposable
     }
 
     private void Retry(object? sender, EventArgs args) => ReadClipboard();
+
+    internal void IgnoreCurrent() => _lastSequence = FocusedTextOutput.GetClipboardSequenceNumber();
 
     private void ReadClipboard()
     {

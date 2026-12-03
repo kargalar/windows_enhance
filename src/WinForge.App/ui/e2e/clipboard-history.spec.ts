@@ -52,7 +52,7 @@ test('Clipboard History searches, filters, and copies the selected entry in mono
     Object.defineProperty(window, 'chrome', { configurable: true, value: { webview: {
       addEventListener: (_: string, listener: (event: MessageEvent) => void) => listeners.add(listener),
       removeEventListener: (_: string, listener: (event: MessageEvent) => void) => listeners.delete(listener),
-      postMessage(message: { command: string; payload: { query: string; kind: ClipboardHistoryState['kind'] } }) {
+      postMessage(message: { command: string; payload: { query: string; kind: ClipboardHistoryState['kind']; source?: ClipboardHistoryState['source'] } }) {
         (window as unknown as { receiveClipboardCommand: (message: unknown) => void }).receiveClipboardCommand(message);
         if (message.command === 'clipboard-history.filter') {
           const { query, kind } = message.payload;
@@ -60,6 +60,11 @@ test('Clipboard History searches, filters, and copies the selected entry in mono
             (kind === 'all' || (kind === 'image' ? item.thumbnail : item.text)) &&
             (!query || item.text?.toLocaleLowerCase('tr').includes(query.toLocaleLowerCase('tr'))));
           snapshot = { ...snapshot, query, kind, items };
+        }
+        if (message.command === 'clipboard-history.source') {
+          const { source } = message.payload;
+          snapshot = { ...snapshot, source, items: source === 'windows' ? [] : initial.items,
+            sourceNotice: source === 'windows' ? 'Windows pano geçmişi kapalı.' : '' };
         }
         queueMicrotask(() => listeners.forEach(listener =>
           listener(new MessageEvent('message', { data: { type: 'feature.state', payload: snapshot } }))));
@@ -88,6 +93,13 @@ test('Clipboard History searches, filters, and copies the selected entry in mono
   await expect(page.getByRole('listitem')).toHaveCount(1);
   await page.getByRole('button', { name: /Panoya kopyala: Görsel 1280/ }).click();
   await expect.poll(() => commands.at(-1)).toEqual({ command: 'clipboard-history.copy', payload: { id: 3 } });
+  const sources = page.getByRole('group', { name: 'Geçmiş kaynağı' });
+  await sources.getByRole('button', { name: 'Windows' }).click();
+  await expect(sources.getByRole('button', { name: 'Windows' })).toHaveAttribute('aria-pressed', 'true');
+  await expect(page.getByRole('status')).toContainText('Windows pano geçmişi kapalı.');
+  await expect(page.getByRole('listitem')).toHaveCount(0);
+  await sources.getByRole('button', { name: 'WinForge' }).click();
+  await expect(sources.getByRole('button', { name: 'WinForge' })).toHaveAttribute('aria-pressed', 'true');
   await page.keyboard.press('Escape');
   await expect.poll(() => commands.at(-1)).toEqual({ command: 'clipboard-history.close', payload: {} });
 });

@@ -20,8 +20,9 @@ extern "C" __declspec(dllexport) whisper_context* wf_load(const char* path, bool
     } catch (...) { return nullptr; }
 }
 extern "C" __declspec(dllexport) void wf_free(whisper_context* context) { whisper_free(context); }
-extern "C" __declspec(dllexport) int wf_transcribe_cancellable(whisper_context* context, const float* audio, int count,
-    const char* language, bool translate, char* output, int capacity, bool (*abort)(void*), void* user_data) {
+extern "C" __declspec(dllexport) int wf_transcribe_prompted(whisper_context* context, const float* audio, int count,
+    const char* language, bool translate, char* output, int capacity, bool (*abort)(void*), void* user_data,
+    const char* prompt) {
     try {
         auto parameters = whisper_full_default_params(WHISPER_SAMPLING_GREEDY);
         // Interactive dictation needs one decoder, including temperature fallback passes.
@@ -29,6 +30,8 @@ extern "C" __declspec(dllexport) int wf_transcribe_cancellable(whisper_context* 
         parameters.n_threads = std::max(1, std::min(8, static_cast<int>(std::thread::hardware_concurrency())));
         parameters.translate = translate;
         parameters.language = language;
+        parameters.initial_prompt = prompt;
+        parameters.carry_initial_prompt = prompt != nullptr;
         parameters.abort_callback = abort;
         parameters.abort_callback_user_data = user_data;
         parameters.encoder_begin_callback = [](whisper_context*, whisper_state*, void* data) {
@@ -51,4 +54,9 @@ extern "C" __declspec(dllexport) int wf_transcribe_cancellable(whisper_context* 
         std::memcpy(output, text.data(), text.size());
         return static_cast<int>(text.size());
     } catch (...) { return -3; }
+}
+
+extern "C" __declspec(dllexport) int wf_transcribe_cancellable(whisper_context* context, const float* audio, int count,
+    const char* language, bool translate, char* output, int capacity, bool (*abort)(void*), void* user_data) {
+    return wf_transcribe_prompted(context, audio, count, language, translate, output, capacity, abort, user_data, nullptr);
 }

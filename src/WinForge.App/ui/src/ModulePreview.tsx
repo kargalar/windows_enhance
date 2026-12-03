@@ -4,6 +4,21 @@ import { copy, moduleDesigns } from './moduleDesigns';
 import { TaskbarPreview } from './TaskbarPreview';
 import { Icon } from './Icon';
 
+function NetworkPreview({ unit, fontSize, stacked, download, upload }: {
+  unit: unknown; fontSize: number; stacked: boolean; download: boolean; upload: boolean;
+}) {
+  if (!download && !upload) return null;
+  const down = unit === 'Mbit/s' ? [copy(['103,6', '103.6']), 'Mbit/s'] : [copy(['12,35', '12.35']), 'MB/s'];
+  const up = unit === 'Mbit/s' ? [copy(['7,05', '7.05']), 'Mbit/s'] :
+    unit === 'MB/s' ? [copy(['0,84', '0.84']), 'MB/s'] : [copy(['860,0', '860.0']), 'KB/s'];
+
+  return <div className={`network-preview ${stacked && download && upload ? 'stacked' : ''}`} style={{ fontSize }}>
+    {download && <span className="network-preview-rate"><Icon name="arrow" size={12}/><strong>{down[0]}</strong><small>{down[1]}</small></span>}
+    {download && upload && <span className="network-preview-divider" />}
+    {upload && <span className="network-preview-rate network-preview-upload"><Icon name="arrow" size={12}/><strong>{up[0]}</strong><small>{up[1]}</small></span>}
+  </div>;
+}
+
 export function ModulePreview({ module }: { module: Module }) {
   const kind=moduleDesigns[module.id]?.preview;
   const value=(key:string) => { const s=module.settings.find(s=>s.key===key); return s?.value ?? s?.defaultValue; };
@@ -21,9 +36,8 @@ export function ModulePreview({ module }: { module: Module }) {
     content=<div className="zone-preview" style={{gridTemplateColumns:master?`${number('master-percent',60,20,80)}% minmax(0,1fr)`:`repeat(${columns},1fr)`,gridTemplateRows:master?'repeat(3,1fr)':`repeat(${rows},1fr)`,gap:`${number('gap',8,0,18)}px`}}>
       {Array.from({length:master?4:columns*rows},(_,i)=><div key={i} style={{gridRow:master&&i===0?'1 / -1':undefined,borderColor:color(i===0?'zone-active-color':'zone-inactive-color',i===0?'#4CC2FF':'#6B6B6B')}}>{value('zone-show-numbers')!==false ? i+1 : ''}</div>)}
     </div>;
-  } else if(kind==='network')content=<div className={`network-preview ${value('layout')==='Alt alta' ? 'stacked':''}`} style={{fontSize:`${number('font-size',14,10,26)}px`}}>
-    {value('show-download')!==false && <span>↓ 12.4 {value('unit')==='Mbit/s'?'Mbit/s':'MB/s'}</span>}{value('show-upload')!==false && <span>↑ 1.2 {value('unit')==='Mbit/s'?'Mbit/s':'MB/s'}</span>}
-  </div>;
+  } else if(kind==='network')content=<NetworkPreview unit={value('unit')} fontSize={number('font-size',11,8,18)}
+    stacked={value('layout')==='Alt alta'} download={value('show-download')!==false} upload={value('show-upload')!==false}/>;
   else if(kind==='border')content=<div className="pinned-preview" style={{border:value('border-enabled')===false?'1px solid var(--border)':`${number('border-thickness',3,1,12)}px solid ${color('border-color','#4CC2FF')}`}}><Icon name="window" size={30}/><span>{copy(['Üste sabitlenen pencere','Pinned window'])}</span></div>;
   else if(kind==='mouse')content=<div className="mouse-preview"><div className="pointer-ring" style={{width:number('click-size',56,24,100),height:number('click-size',56,24,100)}}/><span className="pointer-arrow">↖</span><span>{copy(['Tıklama halkası','Click ring'])}</span></div>;
   else if(kind==='explorer')content=<div className="explorer-preview" style={{fontFamily:String(value('font-family')??'inherit'),fontSize:`${number('font-size',13,10,22)}px`,background:color('background','#f3f5f8'),color:color('text','#243247')}}>

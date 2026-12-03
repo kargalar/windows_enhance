@@ -99,17 +99,30 @@ internal static class Program
     {
         var hits = 0;
         using var binding = new ForegroundShortcutBinding(new(2, 0x86), "", () => hits++);
+        var hookField = typeof(ForegroundShortcutBinding).GetField("_hook",
+            System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic)!;
+        var originalHook = hookField.GetValue(null);
+        using var second = new ForegroundShortcutBinding(new(4, 0x86), "", () => hits += 10);
+        Check(originalHook is not null && ReferenceEquals(originalHook, hookField.GetValue(null)),
+            "Scoped shortcuts share one native keyboard hook thread");
         var key = new KBDLLHOOKSTRUCT { vkCode = 0x86 };
-        Check(!binding.ProcessInput(0x100, key, 2, false), "Scoped shortcut passes through outside its exe");
-        Check(!binding.ProcessInput(0x100, key, 6, true), "Scoped shortcut requires exact modifiers");
-        Check(!binding.ProcessInput(0x100, new KBDLLHOOKSTRUCT { vkCode = 0x86, flags = 0x10 }, 2, true), "Injected keys do not trigger scoped automation");
-        Check(binding.ProcessInput(0x100, key, 2, true) && binding.ProcessInput(0x100, key, 2, true), "Scoped press and repeats are consumed in target exe");
-        Check(binding.ProcessInput(0x101, key, 0, false), "Scoped release remains paired after focus/modifier change");
+        bool Input(int message, uint modifiers, bool focused) => ForegroundShortcutBinding.ProcessInput(message, key, out _, modifiers, focused);
+        Check(!Input(0x100, 2, false), "Scoped shortcut passes through outside its exe");
+        Check(!Input(0x100, 6, true), "Scoped shortcut requires exact modifiers");
+        Check(!ForegroundShortcutBinding.ProcessInput(0x100, new KBDLLHOOKSTRUCT { vkCode = 0x86, flags = 0x10 }, out _, 2, true),
+            "Injected keys do not trigger scoped automation");
+        Check(Input(0x100, 2, true) && Input(0x100, 4, true), "Scoped press owns repeats even after another binding's modifier becomes active");
+        Check(Input(0x101, 0, false), "Scoped release remains paired after focus/modifier change");
         var frame = new DispatcherFrame();
         Dispatcher.CurrentDispatcher.BeginInvoke(DispatcherPriority.Background, new Action(() => frame.Continue = false)); Dispatcher.PushFrame(frame);
         Check(hits == 1, "Held scoped shortcut dispatches only once");
         using var hotkeys = new HotkeyService();
-        using (hotkeys.Suspend()) Check(!binding.ProcessInput(0x100, key, 2, true), "Capture leaves scoped key available to recorder");
+        using (hotkeys.Suspend()) Check(!Input(0x100, 2, true), "Capture leaves scoped key available to recorder");
+        Check(Input(0x100, 4, true), "The second scoped binding handles its own exact press after the first release");
+        binding.Dispose();
+        second.Dispose();
+        Check(ReferenceEquals(originalHook, hookField.GetValue(null)) && Input(0x101, 0, false) && hookField.GetValue(null) is null,
+            "Removing all scoped bindings preserves the consumed release before unloading the shared hook");
     }
 
     private static void ActiveIndicatorChecks()

@@ -9,9 +9,6 @@ namespace WinForge.Modules.Extras;
 /// <summary>Keeps the open Start and Search surfaces on the pointer's display.</summary>
 public sealed class StartMenuPlacementModule : IModuleComponent
 {
-    private const uint ObjectHide = 0x8003;
-    private const uint ObjectCloaked = 0x8017;
-    private const uint ObjectUncloaked = 0x8018;
     private readonly Func<IntPtr, bool> _isStart;
     private readonly Func<IntPtr, bool> _isSearch;
     private readonly Dictionary<IntPtr, Opening> _openings = [];
@@ -43,11 +40,12 @@ public sealed class StartMenuPlacementModule : IModuleComponent
         {
             _timer = new DispatcherTimer(DispatcherPriority.Normal) { Interval = TimeSpan.FromMilliseconds(60) };
             _timer.Tick += OnTick;
-            _objects = new(WindowEventObserver.ObjectDestroy, ObjectHide, OnEvent, Report);
+            _objects = new(WindowEventObserver.ObjectDestroy, WindowEventObserver.ObjectHide, OnEvent, Report);
             _foreground = new(WindowEventObserver.Foreground, WindowEventObserver.Foreground, OnEvent, Report);
-            _cloaking = new(ObjectCloaked, ObjectUncloaked, OnEvent, Report);
+            _cloaking = new(WindowEventObserver.ObjectCloaked, WindowEventObserver.ObjectUncloaked, OnEvent, Report);
             IsActive = true;
-            _timer.Start();
+            try { TrackOpening(Native.GetForegroundWindow()); }
+            catch (Exception error) { Report(error); }
         }
         catch { Deactivate(); throw; }
     }
@@ -78,12 +76,12 @@ public sealed class StartMenuPlacementModule : IModuleComponent
         if (!IsActive) return;
         // Focus can temporarily move to another shell window while Start is
         // still presented. Visibility/cloaking, not focus, ends tracking.
-        if (change.Kind is WindowEventObserver.ObjectDestroy or ObjectHide or ObjectCloaked)
+        if (change.Kind is WindowEventObserver.ObjectDestroy or WindowEventObserver.ObjectHide or WindowEventObserver.ObjectCloaked)
         {
             EndOpening(change.Window);
             return;
         }
-        if (change.Kind is not (WindowEventObserver.ObjectShow or WindowEventObserver.Foreground or ObjectUncloaked)) return;
+        if (change.Kind is not (WindowEventObserver.ObjectShow or WindowEventObserver.Foreground or WindowEventObserver.ObjectUncloaked)) return;
         TrackOpening(change.Window);
     }
 
@@ -93,12 +91,14 @@ public sealed class StartMenuPlacementModule : IModuleComponent
         if (!_isSearch(window) && !_isStart(window)) return;
         if (!Native.GetCursorPos(out var cursor)) return;
         _openings[window] = new();
+        _timer?.Start();
         Move(window, DesktopDisplays.ForPoint(cursor));
     }
 
     private void EndOpening(IntPtr window)
     {
         _openings.Remove(window);
+        if (_openings.Count == 0) _timer?.Stop();
     }
 
     private void OnTick(object? sender, EventArgs args)
@@ -114,9 +114,6 @@ public sealed class StartMenuPlacementModule : IModuleComponent
             try { if (target is not null) Move(window, target); }
             catch (Exception error) { opening.Blocked = true; Report(error); }
         }
-        // Foreground polling also catches shell openings with no SHOW notification.
-        try { TrackOpening(Native.GetForegroundWindow()); }
-        catch (Exception error) { Report(error); }
     }
 
     private static bool IsPresented(IntPtr window) => Native.IsWindowVisible(window) &&

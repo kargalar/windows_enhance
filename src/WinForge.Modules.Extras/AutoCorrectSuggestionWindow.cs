@@ -16,6 +16,7 @@ internal sealed class AutoCorrectSuggestionWindow : Window
     private const double VerticalOffset = 44;
     private readonly Action<string> _acceptSuggestion;
     private readonly IFeatureUiSurface _uiSurface;
+    private IntPtr _handle;
 
     internal AutoCorrectSuggestionWindow(Action<string> acceptSuggestion, IFeatureUiService? featureUi = null)
     {
@@ -36,7 +37,7 @@ internal sealed class AutoCorrectSuggestionWindow : Window
         SizeToContent = SizeToContent.Manual;
         Content = _uiSurface.Element;
         SourceInitialized += ApplyNonActivatingStyle;
-        Closed += (_, _) => _uiSurface.Dispose();
+        Closed += (_, _) => { Volatile.Write(ref _handle, IntPtr.Zero); _uiSurface.Dispose(); };
     }
 
     internal void ShowSuggestions(IReadOnlyList<string> suggestions, IntPtr targetWindow, POINT caret)
@@ -65,7 +66,8 @@ internal sealed class AutoCorrectSuggestionWindow : Window
 
     internal bool ContainsScreenPoint(POINT point)
     {
-        if (!IsVisible || !GetWindowRect(new WindowInteropHelper(this).Handle, out var bounds)) return false;
+        var handle = Volatile.Read(ref _handle);
+        if (handle == IntPtr.Zero || !Native.IsWindowVisible(handle) || !GetWindowRect(handle, out var bounds)) return false;
         return point.X >= bounds.Left && point.X < bounds.Right && point.Y >= bounds.Top && point.Y < bounds.Bottom;
     }
 
@@ -83,6 +85,7 @@ internal sealed class AutoCorrectSuggestionWindow : Window
     private void ApplyNonActivatingStyle(object? sender, EventArgs args)
     {
         var window = new WindowInteropHelper(this).Handle;
+        Volatile.Write(ref _handle, window);
         var style = GetWindowLongPtr(window, ExtendedStyleIndex).ToInt64();
         SetWindowLongPtr(window, ExtendedStyleIndex, new IntPtr(style | NoActivateStyle | ToolWindowStyle));
     }

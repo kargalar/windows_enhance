@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { AppState } from './types';
+import type { AppState, Module } from './types';
 import { DashboardStateBridge } from './dashboardStateBridge';
 import { isShortcutModule } from './moduleGroups';
 import { moduleGroup, moduleIcon } from './modulePresentation';
@@ -190,10 +190,18 @@ export function App() {
         <div className="catalog-toolbar"><span>{t('catalog.modules', undefined, { count: filtered.length })}</span><label>{t('catalog.status')}<select value={status} onChange={e => setStatus(e.target.value)}><option value="all">{t('catalog.allStatus')}</option><option value="active">{t('catalog.enabled')}</option><option value="inactive">{t('catalog.disabled')}</option><option value="error">{t('catalog.errors')}</option></select></label><SaveStatus persistence={state.persistence} /></div>
         <section className="dashboard-grid" aria-label="Modules">
           {filtered.map(module => <article className={`tool-card ${module.isActive ? 'is-enabled' : 'is-disabled'} ${detailsOpen && selected?.id === module.id ? 'selected' : ''} ${module.error ? 'has-error' : ''}`} key={module.id}>
-            <button className="tool-card-open" aria-label={`${module.name}: ${t('card.openSettings')}`} aria-expanded={detailsOpen && selected?.id === module.id} aria-controls="module-details" title={t('card.openSettings')} onClick={event => { detailsOpener.current = event.currentTarget; setSelectedId(module.id); setDetailsOpen(true); }}></button>
+            <button className="tool-card-open" aria-label={`${module.name}: ${t('card.openSettings')}`}
+              aria-describedby={module.windowsIntegration ? `${module.id}-integration` : undefined}
+              aria-expanded={detailsOpen && selected?.id === module.id} aria-controls="module-details"
+              title={module.windowsIntegration ? `${t('card.openSettings')} · ${t(`card.windowsIntegration.${module.windowsIntegration}`)}` : t('card.openSettings')}
+              onClick={event => { detailsOpener.current = event.currentTarget; setSelectedId(module.id); setDetailsOpen(true); }} />
             <div className="tool-card-intro"><span className="tool-icon"><Icon name={moduleIcon(module)} size={40} /></span><div><h2>{module.name}</h2><p>{module.description}</p></div></div>
             {module.error && <p className="tool-card-error">{t('card.error')}</p>}
-            <div className="tool-card-footer"><button className={`tool-favorite ${favorites.includes(module.id) ? 'selected' : ''}`} aria-label={`${module.name}: ${favorites.includes(module.id) ? t('card.removeFavorite') : t('card.addFavorite')}`} title={favorites.includes(module.id) ? t('card.removeFavorite') : t('card.addFavorite')} aria-pressed={favorites.includes(module.id)} onClick={() => setFavorites(current => current.includes(module.id) ? current.filter(id => id !== module.id) : [...current, module.id])}><Icon name="star" size={24} /></button><Toggle checked={module.isActive} label={t('card.enableModule', undefined, { name: module.name })} onChange={enabled => send('module.toggle', { id: module.id, enabled })} /></div>
+            <div className="tool-card-footer">
+              <button className={`tool-favorite ${favorites.includes(module.id) ? 'selected' : ''}`} aria-label={`${module.name}: ${favorites.includes(module.id) ? t('card.removeFavorite') : t('card.addFavorite')}`} title={favorites.includes(module.id) ? t('card.removeFavorite') : t('card.addFavorite')} aria-pressed={favorites.includes(module.id)} onClick={() => setFavorites(current => current.includes(module.id) ? current.filter(id => id !== module.id) : [...current, module.id])}><Icon name="star" size={24} /></button>
+              <IntegrationBadge module={module} />
+              <Toggle checked={module.isActive} label={t('card.enableModule', undefined, { name: module.name })} onChange={enabled => send('module.toggle', { id: module.id, enabled })} />
+            </div>
           </article>)}
           {filtered.length === 0 && <div className="dashboard-empty"><Icon name="search" size={32} /><h2>{favoritesOnly ? t('empty.noFavoritesTitle') : t('empty.noResultsTitle')}</h2><p>{favoritesOnly ? t('empty.noFavoritesDesc') : t('empty.noResultsDesc')}</p><button className="tool-settings-button" onClick={clearFilters}>{t('empty.clearFilters')}</button></div>}
         </section>
@@ -207,5 +215,14 @@ export function App() {
     {showAppearance && <AppearanceDialog dataDirectory={state.dataDirectory} onOpenData={() => send('system.openData')} appearance={state.appearance} onClose={() => setShowAppearance(false)} onChange={updateAppearance} onOpenLogs={() => send('system.openLogs')} />}
     {error && <div className="toast-error" role="alert"><span>{error}</span><button onClick={() => setError('')} aria-label={t('modal.close')}><Icon name="close" size={15} /></button></div>}
   </div>;
+}
+
+function IntegrationBadge({ module }: { module: Module }) {
+  const integration = module.windowsIntegration;
+  if (!integration) return null;
+  return <span className={`tool-integration-badge ${integration}`}>
+    {integration === 'native' ? 'Native' : 'Half'}
+    <span id={`${module.id}-integration`} className="sr-only">{t(`card.windowsIntegration.${integration}`)}</span>
+  </span>;
 }
 

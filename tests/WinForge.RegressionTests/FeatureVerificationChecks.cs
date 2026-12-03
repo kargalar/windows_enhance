@@ -9,6 +9,7 @@ using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
+using Microsoft.Win32;
 using WinForge.Core;
 
 namespace WinForge.RegressionTests;
@@ -20,7 +21,7 @@ internal static class FeatureVerificationChecks
         var extras = Assembly.LoadFrom(Path.Combine(AppContext.BaseDirectory, "modules", "WinForge.Modules.Extras.dll"));
         TestKeyboardLayout(extras, check);
         TestMouseSettings(extras, directory, check);
-        TestAnimationSettings(extras, check);
+        TestWindowTweaks(extras, directory, check);
         TestWordCorrectionEngine(extras, check);
         TestClassicContextMenu(extras, check);
         TestAppearanceDetailWidth(check);
@@ -36,7 +37,7 @@ internal static class FeatureVerificationChecks
         TestKeyboardDelivery(extras, check);
     }
 
-    private static void TestAlwaysOnTop(string directory, Action<bool, string> check)
+    internal static void TestAlwaysOnTop(string directory, Action<bool, string> check)
     {
         var assembly = Assembly.LoadFrom(Path.Combine(AppContext.BaseDirectory, "modules", "WinForge.Modules.AlwaysOnTop.dll"));
         var moduleType = assembly.GetType("WinForge.Modules.AlwaysOnTop.AlwaysOnTopModule")!;
@@ -70,8 +71,31 @@ internal static class FeatureVerificationChecks
             toggle.Invoke(module, [handle]);
             module.Deactivate();
             check(IsTopmost(handle), "Always On Top preserves a window that was already topmost before WinForge pinned it");
-            window.Close();
             module.Activate();
+            context.Settings.Set("border-enabled", true);
+            module.Apply();
+            toggle.Invoke(module, [handle]);
+            var overlays = (System.Collections.IDictionary)moduleType.GetField("_overlays", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(module)!;
+            var overlay = (Window)overlays[handle]!;
+            check(overlay.IsVisible, "A native pinned window starts with a visible border");
+            var previousLeft = overlay.Left;
+            Native.SetWindowPos(handle, IntPtr.Zero, -9700, -9800, 0, 0,
+                Native.SWP_NOSIZE | Native.SWP_NOACTIVATE | 0x0004 /* SWP_NOZORDER */);
+            PumpUntil(() => Math.Abs(overlay.Left - previousLeft) > 50, TimeSpan.FromSeconds(3), "Pinned border move event");
+            check(true, "Windows location events track a pinned window's new position");
+            window.Hide();
+            PumpUntil(() => !overlay.IsVisible, TimeSpan.FromSeconds(3), "Pinned border hide event");
+            window.Show();
+            PumpUntil(() => overlay.IsVisible, TimeSpan.FromSeconds(3), "Pinned border show event");
+            check(true, "Windows hide and show events control the pinned border's visibility");
+            window.WindowState = WindowState.Minimized;
+            PumpUntil(() => !overlay.IsVisible, TimeSpan.FromSeconds(3), "Pinned border minimize event");
+            window.WindowState = WindowState.Normal;
+            PumpUntil(() => overlay.IsVisible, TimeSpan.FromSeconds(3), "Pinned border restore event");
+            check(true, "Windows minimize and restore events control the pinned border's visibility");
+            window.Close();
+            PumpUntil(() => overlays.Count == 0, TimeSpan.FromSeconds(3), "Pinned window destroy event");
+            check(!overlay.IsVisible, "Destroying a pinned window closes its border immediately");
             var before = context.Notifications.Count;
             toggle.Invoke(module, [handle]);
             var tracked = (System.Collections.IDictionary)moduleType.GetField("_pinned", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(module)!;
@@ -87,29 +111,72 @@ internal static class FeatureVerificationChecks
 
     private static bool IsTopmost(IntPtr handle) => (Native.GetWindowLongPtr(handle, Native.GWL_EXSTYLE).ToInt64() & 8) != 0;
 
-    private static void TestAnimationSettings(Assembly extras, Action<bool, string> check)
+    internal static void TestWindowTweaks(Assembly extras, string directory, Action<bool, string> check)
     {
         var moduleType = extras.GetType("WinForge.Modules.Extras.WindowTweaksModule")!;
         var handlerType = moduleType.GetNestedType("SystemParametersHandler", BindingFlags.NonPublic)!;
         var fixture = new AnimationSettingsFixture();
         var handler = Delegate.CreateDelegate(handlerType, fixture, nameof(AnimationSettingsFixture.Invoke));
-        var module = moduleType.GetConstructors(BindingFlags.NonPublic | BindingFlags.Instance).Single().Invoke([handler]);
+        var constructor = moduleType.GetConstructors(BindingFlags.NonPublic | BindingFlags.Instance).Single();
+        var root = @"Software\WinForge\Tests\WindowTweaks." + Guid.NewGuid().ToString("N");
+        var prefix = root + @"\";
+        var module = (ITweakModule)constructor.Invoke([handler, prefix]);
         var original = (int)moduleType.GetMethod("ReadAnimation", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(module, null)!;
         check(original == 1 && fixture.Calls.Single() == (0x48u, 8u),
             "Animation preference reads pass the native ANIMATIONINFO size in both required fields");
         moduleType.GetMethod("WriteAnimation", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(module, [0]);
         check(fixture.Animation == 0 && fixture.Calls.Last() == (0x49u, 8u),
             "Animation preference writes pass the required native size and the requested setting");
+
+        const string advanced = @"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced";
+        const string stateKey = @"Software\WinForge\WindowTweaks";
+        var context = new FeatureContext(directory);
+        module.Initialize(context);
+        try
+        {
+            using var preferences = Registry.CurrentUser.CreateSubKey(prefix + advanced);
+            preferences.SetValue("TaskbarAnimations", 1, RegistryValueKind.DWord);
+            module.Activate();
+            check(fixture.MenuDelay == 0 && !module.IsPersistent,
+                "WinForge applies the Windows menu setting via its native API and keeps persistence opt-in");
+            context.Settings.Set("keep-when-closed", true);
+            context.Settings.Set("menu-delay", 125);
+            module.Apply();
+            check(module.IsPersistent && fixture.MenuDelay == 125 &&
+                  Registry.GetValue(@"HKEY_CURRENT_USER\" + prefix + stateKey, "Original", null) is string,
+                "Keeping settings writes the Windows profile and saves an original snapshot before exit");
+
+            var reopened = (ITweakModule)constructor.Invoke([handler, prefix]);
+            reopened.Initialize(context);
+            reopened.Activate();
+            reopened.Deactivate();
+            check(fixture.MenuDelay == 450 && (int)preferences.GetValue("TaskbarAnimations")! == 1 &&
+                  preferences.GetValue("DisallowShaking") is null && !reopened.IsPersistent &&
+                  Registry.GetValue(@"HKEY_CURRENT_USER\" + prefix + stateKey, "Original", null) is null,
+                "An explicit disable after reopening restores original profile settings and removes the saved snapshot");
+        }
+        finally { Registry.CurrentUser.DeleteSubKeyTree(root, throwOnMissingSubKey: false); }
     }
 
     private sealed class AnimationSettingsFixture
     {
         public List<(uint Action, uint Parameter)> Calls { get; } = [];
         public int Animation { get; private set; } = 1;
+        public int MenuDelay { get; private set; } = 450;
 
         public bool Invoke(uint action, uint parameter, IntPtr data, uint flags)
         {
             Calls.Add((action, parameter));
+            if (action == 0x6A && parameter == 0 && flags == 0 && data != IntPtr.Zero)
+            {
+                Marshal.WriteInt32(data, MenuDelay);
+                return true;
+            }
+            if (action == 0x6B && flags == 1 && data == IntPtr.Zero)
+            {
+                MenuDelay = (int)parameter;
+                return true;
+            }
             if (parameter != 8 || Marshal.ReadInt32(data) != 8) return false;
             if (action == 0x48) Marshal.WriteInt32(data, 4, Animation);
             else if (action == 0x49) Animation = Marshal.ReadInt32(data, 4);
@@ -118,26 +185,33 @@ internal static class FeatureVerificationChecks
         }
     }
 
-    private static void TestMouseSettings(Assembly extras, string directory, Action<bool, string> check)
+    internal static void TestMouseSettings(Assembly extras, string directory, Action<bool, string> check)
     {
         var moduleType = extras.GetType("WinForge.Modules.Extras.MouseTweaksModule")!;
         var handlerType = moduleType.GetNestedType("SystemParametersHandler", BindingFlags.NonPublic)!;
         var constructor = moduleType.GetConstructors(BindingFlags.Instance | BindingFlags.NonPublic).Single();
         var backend = new MouseSettingsFixture();
         var handler = Delegate.CreateDelegate(handlerType, backend, nameof(MouseSettingsFixture.Invoke));
-        var module = (ITweakModule)constructor.Invoke([handler, (Func<uint>)(() => backend.DoubleClickTime)]);
+        var stateKey = @"Software\WinForge\Tests\MouseTweaks." + Guid.NewGuid().ToString("N");
+        var module = (ITweakModule)constructor.Invoke([handler, (Func<uint>)(() => backend.DoubleClickTime), stateKey]);
         var context = new FeatureContext(directory);
+        context.Settings.Set("keep-when-closed", false);
         module.Initialize(context);
         module.Activate();
-        check(backend.DoubleClickTime == 612 && backend.Calls.All(call => call.Action != 0x21),
-            "Mouse module reads double-click timing without resetting it or swapping the left/right buttons");
+        check(backend.DoubleClickTime == 612 && backend.Calls.Select(call => call.Action).SequenceEqual(new[] { 0x03u, 0x68u }),
+            "Mouse module opening with unchanged preferences does not call any Windows setters");
         context.Settings.Set("double-click", 400);
         context.Settings.Set("scroll-lines", 7);
         context.Settings.Set("acceleration", true);
         module.Apply();
-        check(backend.DoubleClickTime == 400 && backend.WheelLines == 7 && backend.Mouse.SequenceEqual(new[] { 0, 0, 0 }) &&
-              backend.Calls.Any(call => call.Action == 0x20 && call.Parameter == 400) && backend.Calls.All(call => call.Action != 0x21),
-            "Mouse module applies double-click timing through SPI_SETDOUBLECLICKTIME while preserving the mouse-button mapping");
+        check(backend.DoubleClickTime == 400 && backend.WheelLines == 7 && backend.Mouse.SequenceEqual(new[] { 6, 10, 0 }) &&
+              backend.Calls.Any(call => call.Action == 0x20 && call.Parameter == 400) &&
+              backend.Calls.All(call => call.Flags == 0 && call.Action != 0x21),
+            "Mouse tweaks affect the live session without persisting settings, replacing thresholds or swapping mouse buttons");
+        var writes = backend.Calls.Count(call => call.Action is 0x04 or 0x20 or 0x69);
+        module.Apply();
+        check(backend.Calls.Count(call => call.Action is 0x04 or 0x20 or 0x69) == writes,
+            "Reapplying mouse preferences does not repeat native writes");
         module.Deactivate();
         check(backend.DoubleClickTime == 612 && backend.WheelLines == 3 && backend.Mouse.SequenceEqual(new[] { 6, 10, 1 }),
             "Disabling mouse tweaks restores its exact captured timing, wheel and acceleration preferences");
@@ -145,9 +219,15 @@ internal static class FeatureVerificationChecks
         module.Deactivate();
         check(backend.Calls.Count == callsAfterRestore, "Mouse preference restoration is idempotent");
 
+        module.Activate();
+        backend.Invoke(0x69, 5, IntPtr.Zero, 0);
+        module.Deactivate();
+        check(backend.WheelLines == 5 && backend.DoubleClickTime == 612 && backend.Mouse.SequenceEqual(new[] { 6, 10, 1 }),
+            "Closing the module restores its changes and preserves a newer Windows mouse preference");
+
         var failingBackend = new MouseSettingsFixture { FailRead = true };
         var failingHandler = Delegate.CreateDelegate(handlerType, failingBackend, nameof(MouseSettingsFixture.Invoke));
-        var failingModule = (ITweakModule)constructor.Invoke([failingHandler, (Func<uint>)(() => failingBackend.DoubleClickTime)]);
+        var failingModule = (ITweakModule)constructor.Invoke([failingHandler, (Func<uint>)(() => failingBackend.DoubleClickTime), stateKey]);
         failingModule.Initialize(new FeatureContext(directory));
         var failed = false;
         try { failingModule.Activate(); }
@@ -155,19 +235,59 @@ internal static class FeatureVerificationChecks
         failingModule.Deactivate();
         check(failed && !failingModule.IsActive && failingBackend.Calls.All(call => call.Action == 0x03),
             "Failed mouse preference capture leaves the module inactive and does not restore invented defaults");
+
+        try
+        {
+            backend.Invoke(0x69, 3, IntPtr.Zero, 0);
+            module.Activate();
+            context.Settings.Set("keep-when-closed", true);
+            module.Apply();
+            check(module.IsPersistent && backend.Calls.Where(call => call.Flags == 1).Select(call => call.Action)
+                .SequenceEqual(new[] { 0x04u, 0x69u, 0x20u }), "Opting in writes all three owned mouse preferences to the Windows profile");
+            module.Shutdown();
+            check(!module.IsActive && backend.WheelLines == 7 && backend.DoubleClickTime == 400 && backend.Mouse[2] == 0,
+                "Shutdown retains persistent mouse preferences without keeping the module active");
+
+            var reloaded = (ITweakModule)constructor.Invoke([handler, (Func<uint>)(() => backend.DoubleClickTime), stateKey]);
+            reloaded.Initialize(context);
+            reloaded.Activate();
+            check(backend.Calls.Count(call => call.Flags == 1) == 3, "Reloading persistent mouse preferences keeps the original backup without rewriting Windows");
+            backend.Invoke(0x69, 5, IntPtr.Zero, 1);
+            reloaded.Deactivate();
+            check(backend.DoubleClickTime == 612 && backend.WheelLines == 5 && backend.Mouse.SequenceEqual(new[] { 6, 10, 1 }),
+                "Disabling persistent mouse settings after a reload restores the baseline and preserves a newer Windows setting");
+
+            reloaded.Activate();
+            context.Settings.Set("keep-when-closed", false);
+            reloaded.Apply();
+            check(!reloaded.IsPersistent && backend.WheelLines == 7 && backend.Calls.Last(call => call.Action == 0x69).Flags == 0,
+                "Turning persistence off removes the profile override and keeps the live session setting");
+            reloaded.Deactivate();
+            check(backend.WheelLines == 5, "Disabling temporary settings restores the latest Windows profile preference");
+
+            context.Settings.Set("keep-when-closed", true);
+            context.Settings.Set("pointer-locator", "Açık");
+            reloaded.Activate();
+            check(backend.PointerLocator && backend.Calls.Last(call => call.Action == 0x101D).Flags == 1,
+                "Mouse locator delegates to native Windows Sonar and persists the preference");
+            reloaded.Deactivate();
+            check(!backend.PointerLocator, "Disabling Mouse Settings restores the Windows pointer locator preference");
+        }
+        finally { Microsoft.Win32.Registry.CurrentUser.DeleteSubKeyTree(stateKey, throwOnMissingSubKey: false); }
     }
 
     private sealed class MouseSettingsFixture
     {
-        public List<(uint Action, uint Parameter)> Calls { get; } = [];
+        public List<(uint Action, uint Parameter, uint Flags)> Calls { get; } = [];
         public int[] Mouse { get; private set; } = [6, 10, 1];
         public uint DoubleClickTime { get; private set; } = 612;
         public int WheelLines { get; private set; } = 3;
+        public bool PointerLocator { get; private set; }
         public bool FailRead { get; init; }
 
         public bool Invoke(uint action, uint parameter, IntPtr data, uint flags)
         {
-            Calls.Add((action, parameter));
+            Calls.Add((action, parameter, flags));
             switch (action)
             {
                 case 0x03:
@@ -186,10 +306,61 @@ internal static class FeatureVerificationChecks
                 case 0x20:
                     DoubleClickTime = parameter;
                     return true;
+                case 0x101C:
+                    Marshal.WriteInt32(data, PointerLocator ? 1 : 0);
+                    return true;
+                case 0x101D:
+                    PointerLocator = data != IntPtr.Zero;
+                    return true;
                 default:
                     throw new InvalidOperationException($"Unexpected mouse settings API action: {action:X}");
             }
         }
+    }
+
+    internal static void TestWindowsOwnedSettings(Assembly extras, string directory, Action<bool, string> check)
+    {
+        var root = @"Software\WinForge\Tests\NativeSettings." + Guid.NewGuid().ToString("N");
+        var registry = Microsoft.Win32.Registry.CurrentUser;
+        try
+        {
+            var states = new Dictionary<uint, bool> { [0x82] = true, [0x90] = true, [0x8E] = true, [0x8C] = true };
+            var writes = new List<(uint Action, uint Flags)>();
+            var constructor = extras.GetType("WinForge.Modules.Extras.WindowsSnapSettingsModule")!
+                .GetConstructors(BindingFlags.Instance | BindingFlags.NonPublic).Single();
+            Func<uint, bool> read = action => states[action];
+            Action<uint, bool, uint> write = (action, value, flags) => { states[action - 1] = value; writes.Add((action, flags)); };
+            var context = new FeatureContext(directory);
+            var snap = (ITweakModule)constructor.Invoke([read, write, root]);
+            snap.Initialize(context);
+            snap.Activate();
+            check(snap.IsPersistent && writes.Count == 0, "Windows Snap preserves all native preferences by default");
+            context.Settings.Set("dock-moving", "Kapalı");
+            snap.Apply();
+            check(writes.SequenceEqual(new[] { (0x91u, 1u) }) && !states[0x90], "Windows Snap writes only the requested profile preference");
+            var reopened = (ITweakModule)constructor.Invoke([read, write, root]);
+            reopened.Initialize(context);
+            reopened.Activate();
+            check(writes.Count == 1, "Reopening Snap settings does not repeat the profile write");
+            reopened.Deactivate();
+            check(states[0x90] && writes.Last() == (0x91u, 1u), "Windows Snap restores the exact baseline after reopening WinForge");
+
+            var contextMenuType = extras.GetType("WinForge.Modules.Extras.WindowsContextMenuCommandsModule")!;
+            var menu = (ITweakModule)contextMenuType.GetConstructors(BindingFlags.Instance | BindingFlags.NonPublic).Single().Invoke([root]);
+            var menuContext = new FeatureContext(directory);
+            menuContext.Settings.Set("file-items", "Fixture|notepad.exe \"%1\"");
+            var menuKey = root + @"\*\shell";
+            using (var existing = registry.CreateSubKey(menuKey + @"\WinForge.External")) existing.SetValue(null, "keep");
+            menu.Initialize(menuContext);
+            menu.Activate();
+            using (var command = registry.OpenSubKey(menuKey + @"\WinForge.0\command"))
+                check(menu.IsPersistent && command?.GetValue(null) as string == "notepad.exe \"%1\"", "Static File Explorer verb has its original command and can be invoked without WinForge");
+            menu.Deactivate();
+            using var removed = registry.OpenSubKey(menuKey + @"\WinForge.0");
+            using var untouched = registry.OpenSubKey(menuKey + @"\WinForge.External");
+            check(removed is null && untouched is not null, "Disabling the Windows verb clears only the registered WinForge commands");
+        }
+        finally { registry.DeleteSubKeyTree(root, throwOnMissingSubKey: false); }
     }
 
     private sealed class FeatureContext(string directory) : IModuleContext

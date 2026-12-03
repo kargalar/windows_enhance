@@ -11,7 +11,7 @@ internal static class CombinedModuleChecks
         var path = Path.Combine(directory, "combined-modules.json");
         File.WriteAllText(path, JsonSerializer.Serialize(new
         {
-            Enabled = new[] { "start-tweaks", "search-tweaks", "mouse-spotlight", "mouse-jump", "peek-preview" },
+            Enabled = new[] { "start-tweaks", "search-tweaks", "mouse-spotlight", "mouse-jump", "peek-preview", "program-shortcuts", "clipboard-history", "context-menu" },
             Values = new Dictionary<string, Dictionary<string, string>>
             {
                 ["start-appearance"] = new() { ["width"] = "650", ["hide-labels"] = "true" },
@@ -19,33 +19,44 @@ internal static class CombinedModuleChecks
                 ["search-tweaks"] = new() { ["web"] = "false" },
                 ["mouse-tweaks"] = new() { ["scroll-lines"] = "7" },
                 ["mouse-spotlight"] = new() { ["click-color-left"] = "Mor" },
+                ["program-shortcuts"] = new() { ["rules"] = """[{"id":"keys","name":"Downloads via Explorer","enabled":false,"shortcut":"Ctrl+Alt+F9","action":"downloads","useWindows":true},{"id":"mouse","name":"Downloads via mouse","enabled":false,"shortcut":"MouseX2","action":"downloads","useWindows":false}]""" },
+                ["context-menu"] = new() { ["desktop-items"] = "Not Defteri|notepad.exe" },
                 ["peek-preview"] = new() { ["hotkey-enabled"] = "true" },
                 ["mouse-jump"] = new() { ["shortcut"] = "Win+Alt+J" }
             }
         }));
         var store = new SettingsStore(path);
-        check(store.Enabled.SetEquals(["start-menu", "mouse"]), "Legacy enabled modules migrate to the two combined modules");
+        check(store.Enabled.SetEquals(["start-menu", "windows-start-settings", "mouse", "program-shortcuts", "windows-shell-shortcuts",
+            "clipboard-history", "windows-clipboard-history", "context-menu", "windows-context-menu-commands"]),
+            "Migration activates the Windows counterparts of the configured features");
         check(!store.Enabled.Contains("peek-preview") && !store.Values.ContainsKey("peek-preview"), "Removed file preview settings are discarded during migration");
         var start = store.For("start-menu");
         var mouse = store.For("mouse");
-        check(start["appearance-enabled"] == "false" && start["cleanup-enabled"] == "true" && start["search-enabled"] == "true",
+        var nativeStart = store.For("windows-start-settings");
+        var nativeMouse = store.For("mouse-settings");
+        check(start["appearance-enabled"] == "false" && nativeStart["cleanup-enabled"] == "true" && nativeStart["search-enabled"] == "true",
             "Start migration preserves the three independent enabled states");
-        check(start["width"] == "650" && start["hide-labels"] == "true" && start["recent"] == "false" && start["web"] == "false",
+        check(start["width"] == "650" && start["hide-labels"] == "true" && nativeStart["recent"] == "false" && nativeStart["web"] == "false",
             "Start appearance, cleanup and search values survive migration");
-        check(mouse["tweaks-enabled"] == "false" && mouse["spotlight-enabled"] == "true" && mouse["scroll-lines"] == "7" && mouse["click-color-left"] == "Mor",
+        check(!store.Enabled.Contains("mouse-settings") && mouse["spotlight-enabled"] == "true" && nativeMouse["scroll-lines"] == "7" && mouse["click-color-left"] == "Mor",
             "Mouse settings and independent enabled states survive migration");
+        check(store.For("program-shortcuts")["rules"].Contains("\"mouse\"") && !store.For("program-shortcuts")["rules"].Contains("\"keys\"") &&
+              store.For("windows-shell-shortcuts")["rules"].Contains("\"keys\""), "Only Explorer-owned keyboard shortcuts move to the native card");
+        check(store.For("windows-context-menu-commands")["desktop-items"] == "Not Defteri|notepad.exe" && !store.For("context-menu").ContainsKey("desktop-items"),
+            "Static context menu commands move to the Windows-owned card");
         check(!store.Values.ContainsKey("mouse-jump") && !store.Values.ContainsKey("start-tweaks"), "Retired settings are removed");
         store.Save();
         var reloaded = new SettingsStore(path);
         check(reloaded.Enabled.SetEquals(store.Enabled) && reloaded.For("start-menu")["width"] == "650",
             "Combined migration is stable after save and reload");
         reloaded.Enabled.Remove("mouse");
-        reloaded.For("mouse")["scroll-lines"] = "4";
+        reloaded.Enabled.Remove("windows-clipboard-history");
+        reloaded.For("mouse-settings")["scroll-lines"] = "4";
         reloaded.Enabled.Add("mouse-tweaks");
         reloaded.For("mouse-tweaks")["scroll-lines"] = "9";
         reloaded.Save();
         reloaded = new SettingsStore(path);
-        check(!reloaded.Enabled.Contains("mouse") && reloaded.For("mouse")["scroll-lines"] == "4",
+        check(!reloaded.Enabled.Contains("mouse") && !reloaded.Enabled.Contains("windows-clipboard-history") && reloaded.For("mouse-settings")["scroll-lines"] == "4",
             "Repeated migration preserves newer combined settings and disabled state");
 
         var logger = new FileLogger(Path.Combine(directory, "combined-modules.log"));

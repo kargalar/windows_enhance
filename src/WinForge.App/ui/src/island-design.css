@@ -108,7 +108,8 @@ html { background: var(--island-base); }
   border-color: #ffffff19; border-radius: var(--island-radius); background: radial-gradient(ellipse at 0 0, #ffffff05, transparent 65%), var(--island-surface); box-shadow: 0 18px 50px #0006, inset 0 1px #ffffff08;
   animation: surface-arrive var(--motion-surface) var(--ease-island);
 }
-.feature-root :is(.osd-card, .lock-keys-card) { border-radius: 999px; border-color: #ffffff1c; background: #08090bf5; box-shadow: 0 9px 30px #0005, inset 0 1px #ffffff0c; animation: surface-arrive var(--motion-surface) var(--ease-island); }
+.feature-root :is(.osd-card:not(.osd-monitor-list, .osd-brightness), .lock-keys-card) { border-radius: 999px; }
+.feature-root :is(.osd-card, .lock-keys-card) { border-color: #ffffff1c; background: #08090bf5; box-shadow: 0 9px 30px #0005, inset 0 1px #ffffff0c; animation: surface-arrive var(--motion-surface) var(--ease-island); }
 .feature-root:not(.feature-root-island) :is(button, input:not([type=range]):not([type=checkbox]):not([type=color]), select, textarea) { border-radius: 14px; transition: background var(--motion-quick), border-color var(--motion-quick), transform var(--motion-surface) var(--ease-island); }
 .feature-root:not(.feature-root-island) button:active:not(:disabled) { transform: scale(.97); }
 .feature-root:not(.feature-root-island) :is(button, input, select, textarea):focus-visible { outline: 2px solid #a5baff; outline-offset: 2px; }

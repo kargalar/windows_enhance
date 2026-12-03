@@ -21,7 +21,7 @@ inline std::wstring Normalize(std::wstring text) {
 }
 inline std::wstring Canonical(std::wstring const& text, std::wstring const& parent = {}) {
     auto name = Normalize(text), scope = Normalize(parent);
-    if (name == L"masa\u00fcst\u00fc k\u0131sayolu olu\u015ftur") return L"prepared:desktop-shortcut";
+    if (name == L"k\u0131sayolu masa\u00fcst\u00fcne g\u00f6nder" || name == L"masa\u00fcst\u00fc k\u0131sayolu olu\u015ftur") return L"prepared:desktop-shortcut";
     if (name == L"dosyay\u0131 / k\u0131sayolu gizle veya g\u00f6ster") return L"prepared:toggle-hidden";
     if (name == L"klas\u00f6r simgesini de\u011fi\u015ftir") return L"prepared:folder-icon";
     if (name == L"gizli \u00f6\u011feleri g\u00f6ster / gizle") return L"prepared:hidden-items";

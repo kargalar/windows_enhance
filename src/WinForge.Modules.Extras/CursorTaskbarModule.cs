@@ -10,6 +10,9 @@ public sealed class CursorTaskbarModule : IModuleComponent
     private readonly Dictionary<IntPtr, uint> _hidden = [];
     private readonly HashSet<IntPtr> _autoHideRecovered = [];
     private DispatcherTimer? _timer;
+    private bool _refreshPending;
+    private IntPtr _lastDisplay;
+    private long _nextRefresh;
     private IModuleContext? _context;
     public string Id => "cursor-taskbar";
     public string Name => "Görev Çubuğu Konumu";
@@ -22,11 +25,12 @@ public sealed class CursorTaskbarModule : IModuleComponent
     public void Activate()
     {
         if (IsActive) return;
-        _timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(200) };
+        _timer = new DispatcherTimer(DispatcherPriority.Background) { Interval = TimeSpan.FromMilliseconds(200) };
         _timer.Tick += OnTick;
         IsActive = true;
         _timer.Start();
-        OnTick(null, EventArgs.Empty);
+        var timer = _timer;
+        timer.Dispatcher.InvokeAsync(() => OnTick(timer, EventArgs.Empty), DispatcherPriority.Background);
     }
     public void Apply() { }
     public void Deactivate()
@@ -35,25 +39,28 @@ public sealed class CursorTaskbarModule : IModuleComponent
         _timer?.Stop();
         if (_timer is not null) _timer.Tick -= OnTick;
         _timer = null;
+        _lastDisplay = IntPtr.Zero;
+        _nextRefresh = 0;
         Restore();
         _autoHideRecovered.Clear();
         Warning = null;
     }
 
-    private void OnTick(object? sender, EventArgs args)
+    private async void OnTick(object? sender, EventArgs args)
     {
+        if (_refreshPending || sender != _timer || !IsActive) return;
+        _refreshPending = true;
         try
         {
             if (!Native.GetCursorPos(out var cursor)) return;
-            var target = DesktopDisplays.ForPoint(cursor).Handle;
-            var bars = new List<(IntPtr Window, uint Process, IntPtr Display)>();
-            Native.EnumWindows((window, _) =>
-            {
-                if (!IsTaskbar(window)) return true;
-                Native.GetWindowThreadProcessId(window, out var pid);
-                bars.Add((window, pid, DesktopDisplays.ForWindow(window).Handle));
-                return true;
-            }, IntPtr.Zero);
+            if (DesktopDisplays.MonitorForPoint(cursor) == _lastDisplay && Environment.TickCount64 < _nextRefresh) return;
+            // Explorer can be busy. Keep its auto-hide query off the UI dispatcher.
+            var autoHide = await Task.Run(IsAutoHide);
+            if (sender != _timer || !Native.GetCursorPos(out cursor)) return;
+            var target = DesktopDisplays.MonitorForPoint(cursor);
+            var bars = FindTaskbars();
+            _lastDisplay = target;
+            _nextRefresh = Environment.TickCount64 + 1000;
             foreach (var window in _hidden.Keys.ToArray())
                 if (!bars.Any(bar => bar.Window == window && bar.Process == _hidden[window])) _hidden.Remove(window);
 
@@ -61,7 +68,7 @@ public sealed class CursorTaskbarModule : IModuleComponent
             // the taskbar HWND interferes with those windows even after it is shown.
             // Let Explorer reveal the bar under the pointer, while recovering any
             // windows left hidden by an interrupted earlier WinForge session.
-            if (IsAutoHide())
+            if (autoHide)
             {
                 Restore();
                 _autoHideRecovered.RemoveWhere(window => bars.All(bar => bar.Window != window));
@@ -94,10 +101,27 @@ public sealed class CursorTaskbarModule : IModuleComponent
         }
         catch (Exception error)
         {
+            if (sender != _timer) return;
             Restore();
             Warning = "Görev çubuğu monitöre göre gösterilemedi: " + error.Message;
             _context?.Log.Error(Warning, error);
         }
+        finally { _refreshPending = false; }
+    }
+
+    private static List<(IntPtr Window, uint Process, IntPtr Display)> FindTaskbars()
+    {
+        var bars = new List<(IntPtr, uint, IntPtr)>();
+        void Add(IntPtr window)
+        {
+            if (window != IntPtr.Zero && Native.GetWindowThreadProcessId(window, out var pid) != 0)
+                bars.Add((window, pid, DesktopDisplays.ForWindow(window).Handle));
+        }
+        Add(Native.FindWindow("Shell_TrayWnd", null));
+        var secondary = IntPtr.Zero;
+        while ((secondary = Native.FindWindowEx(IntPtr.Zero, secondary, "Shell_SecondaryTrayWnd", null)) != IntPtr.Zero)
+            Add(secondary);
+        return bars;
     }
 
     private void Restore()

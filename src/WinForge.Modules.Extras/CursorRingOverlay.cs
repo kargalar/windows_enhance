@@ -89,9 +89,8 @@ public sealed class CursorRingOverlay : Window
 
     private void Tick()
     {
-        if (_followCursor)
+        if (_followCursor && Native.GetCursorPos(out var current) && (current.X != _point.X || current.Y != _point.Y))
         {
-            Native.GetCursorPos(out var current);
             _point = current;
             MoveToCursor();
         }

@@ -3,19 +3,14 @@ using WinForge.Core;
 
 namespace WinForge.Modules.Extras;
 
-public sealed class ThemeSwitchModule : ITweakModule
+public sealed class ThemeSwitchModule : ITweakModule, IAsyncTweakModule
 {
-    private const string Personalize = @"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize";
-
     private static readonly string[] Targets = { "Uygulamalar + sistem", "Yalnızca uygulamalar", "Yalnızca sistem" };
 
     private IModuleContext? _context;
     private IDisposable? _hotkey;
-    private Timer? _scheduleTimer;
-    private RegSnapshot? _apps;
-    private RegSnapshot? _system;
-    private bool _light;
-    private int _scheduleBusy;
+    private WindowsThemeSnapshot? _original;
+    private bool _scheduled;
 
     public string Id => "theme-switch";
     public string Name => "Açık / Koyu Tema";
@@ -23,6 +18,7 @@ public sealed class ThemeSwitchModule : ITweakModule
     public string Description => "Alt+Shift+L ile Windows'un uygulama ve sistem temasını tek tuşla değiştirir.";
     public string? Warning => null;
     public bool IsActive { get; private set; }
+    public bool IsPersistent => _scheduled;
 
     public IReadOnlyList<SettingDescriptor> Settings { get; } = new[]
     {
@@ -71,43 +67,75 @@ public sealed class ThemeSwitchModule : ITweakModule
 
     public void Activate()
     {
-        _apps = new RegSnapshot(Personalize, "AppsUseLightTheme");
-        _system = new RegSnapshot(Personalize, "SystemUsesLightTheme");
-        _light = ReadLight();
-
-        IsActive = true;
+        if (IsActive) return;
         RegisterHotkey();
-        RestartSchedule();
+        _original = WindowsThemeSchedule.CaptureOriginal();
+        _scheduled = ApplySchedule();
+        IsActive = true;
+    }
+
+    public async Task ActivateAsync()
+    {
+        if (IsActive) return;
+        RegisterHotkey();
+        _original = await Task.Run(WindowsThemeSchedule.CaptureOriginal);
+        _scheduled = await Task.Run(ApplySchedule);
+        IsActive = true;
     }
 
     public void Deactivate()
     {
+        if (IsActive && _original is { } original) WindowsThemeSchedule.Remove(original);
+        FinishDeactivation();
+    }
+
+    public async Task DeactivateAsync()
+    {
+        if (IsActive && _original is { } original)
+        {
+            ReleaseHotkey();
+            try { await Task.Run(() => WindowsThemeSchedule.Remove(original)); }
+            catch
+            {
+                RegisterHotkey();
+                throw;
+            }
+        }
+        FinishDeactivation();
+    }
+
+    private void FinishDeactivation()
+    {
+        _original = null;
+        _scheduled = false;
         IsActive = false;
-        _scheduleTimer?.Dispose();
-        _scheduleTimer = null;
+        ReleaseHotkey();
+    }
+
+    private void ReleaseHotkey()
+    {
         _hotkey?.Dispose();
         _hotkey = null;
-
-        _apps?.Restore();
-        _system?.Restore();
-        _apps = null;
-        _system = null;
-        Reg.Broadcast("ImmersiveColorSet");
     }
 
     public void Apply()
     {
         if (!IsActive) return;
-
-        _hotkey?.Dispose();
-        _hotkey = null;
         RegisterHotkey();
-        _light = ReadLight();
-        RestartSchedule();
+        _scheduled = ApplySchedule();
+    }
+
+    public async Task ApplyAsync()
+    {
+        if (!IsActive) return;
+        ReleaseHotkey();
+        try { _scheduled = await Task.Run(ApplySchedule); }
+        finally { RegisterHotkey(); }
     }
 
     private void RegisterHotkey()
     {
+        ReleaseHotkey();
         var context = _context ?? throw new InvalidOperationException("Modül başlatılmadı.");
         if (!context.Settings.GetBool("hotkey-enabled", true)) return;
 
@@ -117,39 +145,23 @@ public sealed class ThemeSwitchModule : ITweakModule
 
     private void Toggle()
     {
-        ApplyTheme(!_light);
-        _context?.Notify(_light ? "Açık tema" : "Koyu tema");
+        if (!IsActive) return;
+        var light = WindowsThemeSchedule.Toggle(ReadTarget());
+        _context?.Notify(light ? "Açık tema" : "Koyu tema");
     }
 
-    private void RestartSchedule()
+    private bool ApplySchedule()
     {
-        _scheduleTimer?.Dispose();
-        _scheduleTimer = null;
-        if (!IsActive || !(_context?.Settings.GetBool("schedule-enabled", false) ?? false)) return;
-
-        _scheduleTimer = new Timer(_ => ApplyScheduledTheme(), null, TimeSpan.Zero, TimeSpan.FromMinutes(1));
-    }
-
-    private void ApplyScheduledTheme()
-    {
-        if (!IsActive || Interlocked.Exchange(ref _scheduleBusy, 1) != 0) return;
-        try
+        var settings = _context!.Settings;
+        if (!settings.GetBool("schedule-enabled", false))
         {
-            var settings = _context?.Settings;
-            if (settings is null || !settings.GetBool("schedule-enabled", false)) return;
-
-            var lightStart = ReadScheduleTime(settings.GetString("light-time", "07:00"), new TimeOnly(7, 0), "light-time");
-            var darkStart = ReadScheduleTime(settings.GetString("dark-time", "19:00"), new TimeOnly(19, 0), "dark-time");
-            ApplyTheme(IsLightPeriod(TimeOnly.FromDateTime(DateTime.Now), lightStart, darkStart));
+            WindowsThemeSchedule.Remove();
+            return false;
         }
-        catch (Exception exception)
-        {
-            _context?.Log.Error("Zamanlanmış tema uygulanamadı.", exception);
-        }
-        finally
-        {
-            Interlocked.Exchange(ref _scheduleBusy, 0);
-        }
+        var lightStart = ReadScheduleTime(settings.GetString("light-time", "07:00"), new TimeOnly(7, 0), "light-time");
+        var darkStart = ReadScheduleTime(settings.GetString("dark-time", "19:00"), new TimeOnly(19, 0), "dark-time");
+        WindowsThemeSchedule.Install(new WindowsThemePlan(lightStart, darkStart, ReadTarget()), _original!.Value);
+        return true;
     }
 
     private TimeOnly ReadScheduleTime(string value, TimeOnly fallback, string settingKey)
@@ -166,38 +178,14 @@ public sealed class ThemeSwitchModule : ITweakModule
             ? time
             : null;
 
-    private void ApplyTheme(bool light)
-    {
-        if (_light == light) return;
+    internal static bool IsLightPeriod(TimeOnly now, TimeOnly lightStart, TimeOnly darkStart) =>
+        new WindowsThemePlan(lightStart, darkStart, WindowsThemeTarget.AppsAndSystem).IsLightAt(now);
 
-        var value = light ? 1 : 0;
-        var target = _context?.Settings.GetString("target", Targets[0]) ?? Targets[0];
-
-        if (!string.Equals(target, Targets[2], StringComparison.CurrentCultureIgnoreCase))
-            Reg.WriteDword(Personalize, "AppsUseLightTheme", value);
-
-        if (!string.Equals(target, Targets[1], StringComparison.CurrentCultureIgnoreCase))
-            Reg.WriteDword(Personalize, "SystemUsesLightTheme", value);
-
-        _light = light;
-        Reg.Broadcast("ImmersiveColorSet");
-    }
-
-    internal static bool IsLightPeriod(TimeOnly now, TimeOnly lightStart, TimeOnly darkStart)
-    {
-        if (lightStart == darkStart) return true;
-        return lightStart < darkStart
-            ? now >= lightStart && now < darkStart
-            : now >= lightStart || now < darkStart;
-    }
-
-    private bool ReadLight()
+    private WindowsThemeTarget ReadTarget()
     {
         var target = _context?.Settings.GetString("target", Targets[0]) ?? Targets[0];
-        var key = string.Equals(target, Targets[2], StringComparison.CurrentCultureIgnoreCase)
-            ? "SystemUsesLightTheme"
-            : "AppsUseLightTheme";
-
-        return (Reg.ReadDword(Personalize, key) ?? 1) == 1;
+        if (string.Equals(target, Targets[1], StringComparison.CurrentCultureIgnoreCase)) return WindowsThemeTarget.Apps;
+        if (string.Equals(target, Targets[2], StringComparison.CurrentCultureIgnoreCase)) return WindowsThemeTarget.System;
+        return WindowsThemeTarget.AppsAndSystem;
     }
 }

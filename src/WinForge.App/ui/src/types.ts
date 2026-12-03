@@ -24,6 +24,7 @@ export type Module = {
   description: string;
   warning?: string;
   isActive: boolean;
+  windowsIntegration?: 'native' | 'half' | null;
   error?: string;
   panelAvailable?: boolean;
   panelLoaded?: boolean;

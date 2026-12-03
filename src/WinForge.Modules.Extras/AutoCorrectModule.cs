@@ -235,7 +235,7 @@ public sealed class AutoCorrectModule : ITweakModule, IAsyncTweakModule
     {
         _spellChecker = SpellEngine.Instance;
         _suggestionWindow = new AutoCorrectSuggestionWindow(AcceptSuggestion, (_context as IFeatureUiContext)?.FeatureUi);
-        ++_hookGeneration;
+        Interlocked.Increment(ref _hookGeneration);
         try { _hook = new KeyboardHookThread(_callback); }
         catch
         {
@@ -243,13 +243,24 @@ public sealed class AutoCorrectModule : ITweakModule, IAsyncTweakModule
             _suggestionWindow = null;
             throw;
         }
-        _mouseHook = new GlobalMouseHook();
-        _mouseHook.LeftButtonDown += point =>
+        var suggestionWindow = _suggestionWindow;
+        _mouseHook = new GlobalMouseHook
         {
-            if (_suggestionWindow?.ContainsScreenPoint(point) != true) InvalidateQueuedInput();
+            EventFilter = input =>
+            {
+                if (!IsActive || (input.Message == Native.WM_LBUTTONDOWN && suggestionWindow.ContainsScreenPoint(input.Point))) return false;
+                var generation = Interlocked.Increment(ref _hookGeneration);
+                var observed = Interlocked.Increment(ref _observedInput);
+                _dispatcher.BeginInvoke(DispatcherPriority.Input, new Action(() =>
+                {
+                    if (!IsActive || generation != _hookGeneration) return;
+                    _processedInput = observed;
+                    InvalidateInput();
+                }));
+                return false;
+            }
         };
-        _mouseHook.RightButtonDown += _ => InvalidateQueuedInput();
-        try { _mouseHook.Install(); }
+        try { _mouseHook.Install(Native.WM_LBUTTONDOWN, Native.WM_RBUTTONDOWN); }
         catch
         {
             _hook?.Dispose();
@@ -266,7 +277,7 @@ public sealed class AutoCorrectModule : ITweakModule, IAsyncTweakModule
     public void Deactivate()
     {
         IsActive = false;
-        ++_hookGeneration;
+        Interlocked.Increment(ref _hookGeneration);
         InvalidateInput();
         _sessionIgnoredWords.Clear();
         _mouseHook?.Dispose();

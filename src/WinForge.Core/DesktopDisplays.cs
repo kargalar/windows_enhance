@@ -16,7 +16,8 @@ public static class DesktopDisplays
     }
 
     public static DesktopDisplay ForWindow(IntPtr window) => Read(MonitorFromWindow(window, 2));
-    public static DesktopDisplay ForPoint(POINT point) => Read(MonitorFromPoint(point, 2));
+    public static DesktopDisplay ForPoint(POINT point) => Read(MonitorForPoint(point));
+    public static IntPtr MonitorForPoint(POINT point) => MonitorFromPoint(point, 2);
 
     private static DesktopDisplay Read(IntPtr monitor)
     {

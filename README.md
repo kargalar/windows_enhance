@@ -53,6 +53,7 @@ Doğrulama: `dotnet run --project tests/WinForge.AutomationTests -c Release -p:P
 **Başlat → Başlat Menüsü Tasarımı → Görünüm → Simge altındaki adları gizle** seçeneği, sabitlenmiş uygulama ve klasörlerin adlarını gizleyerek yalnızca simgelerini gösterir. Simge boyutu ve yalnızca sabitlenmiş uygulamaları gösterme ayarlarıyla birlikte kullanılabilir; seçenek veya modül kapatılınca adlar geri gelir.
 
 **Başlat → Başlat Menüsü → Boyut ve görünüm → Başlat ve arama fareyi monitörler arasında takip etsin** seçeneği açıkken Başlat ve Windows araması, açık kaldıkları sürece farenin bulunduğu monitörü takip eder.
+Windows, bu yüzeylerin ne zaman açılıp kapandığını bildirir. İkisi de kapalıyken fare konumu denetlenmez.
 
 **Başlat → Başlat Menüsü → Boyut ve görünüm → Görev çubuğunu farenin bulunduğu monitörde göster** seçeneği, görev çubuğunu fareyle birlikte monitörler arasında gösterir. Windows'ta görev çubuğunun tüm ekranlarda gösterilmesi açık ve otomatik gizleme kapalı olmalıdır; hedef ekranda görev çubuğu yoksa mevcut çubuklar gizlenmez. Otomatik gizleme açıkken Windows'un kenardan açma davranışı korunur. Seçenek veya modül kapatıldığında WinForge'un gizlediği çubuklar geri gösterilir.
 
@@ -97,7 +98,7 @@ uygulama içinden tek tek açılır/kapatılır, ayarları kendi panelinden düz
 | **Başlat Menüsü** | Tasarım, boyut, görünür bölümler, öneriler, yeni uygulama bildirimleri, son kullanılan öğeler ve Windows arama temizliği tek modülde. Önceki ayarlar ve etkin durumlar otomatik aktarılır. |
 | **Varsayılan Yollar** | Masaüstü, Belgeler, İndirilenler, Resimler, Müzik ve Videolar konumlarını onayla değiştirir; ilk konuma dönüş kaydı saklar; yeni uygulama/içerik depolama ayarlarını açar |
 | **Varsayılan Programlar** | Kayıtlı dosya uzantılarını ve geçerli uygulamalarını arar; uzantıyı kopyalayıp program seçimi için Windows varsayılan uygulamalar ekranını açar |
-| **Power Display · Ekran Denetimi** | Dahili panel parlaklığını Windows WMI, harici ekranlarda desteklenen parlaklık/kontrast/ses/giriş/renk denetimlerini DDC/CI üzerinden yönetir; profilleri ve gündüz/gece zamanlamasını destekler, imleçteki harici ekran için isteğe bağlı parlaklık kısayolları sunar |
+| **Power Display · Ekran Denetimi** | Dahili panel parlaklığını Windows WMI, harici ekranlarda desteklenen parlaklık/kontrast/ses/giriş/renk denetimlerini DDC/CI üzerinden yönetir; profilleri, gündüz/gece zamanlamasını ve tüm destekli ekranlar için isteğe bağlı parlaklık kısayollarını sunar |
 | **Fluent Medya Flyout’u** | `Win+Alt+M` ve `Ctrl+Alt+V`; ana ses/sessiz denetimi, donanım ses tuşlarında alt-orta ses OSD’si ve medya tuşlarında flyout; Windows Core Audio üzerinden algılanabilen harici kulaklık/aygıt ses değişimlerinde OSD; isteğe bağlı görev çubuğu üstü mini oynatıcı (sağ tıkta medya/ses/oynatıcı eylemleri ve isteğe bağlı ana ses tekerlek kontrolü), WASAPI çıkış sesinden gerçek zamanlı spektrum görselleştiricisi, filtrelenebilir medya uygulamaları ve oturum seçimi/sabitleme, albüm kapağı, oynat/önceki/sonraki, parça arama ve shuffle/repeat, kilit tuşu OSD’si, köşe ve monitör seçimi, siyah koyu görünüm, belirme animasyonu, etkinlik sonrası otomatik kapanma ve tam ekran uygulama bastırması |
 | **Başlangıçta Aç** | Windows oturum açtığında WinForge'u arka planda (tepside) başlatır |
 
@@ -105,10 +106,19 @@ Kısayollar: `Alt+F` her zaman üstte · `Alt+Q` ekrandan metin · `Alt+Shift+L`
 `Win+Alt+C` renk seçici · `Ctrl+Alt+M` ekran cetveli ·
 `Ctrl` çift basış fareyi vurgular.
 
+**Görünüm → Arayüz İnce Ayarları → WinForge kapalıyken ayarları koru** seçeneği
+açıkken pencere ve görev çubuğu animasyonları, menü gecikmesi ve Aero Shake
+tercihleri Windows profilinde kalır. Modülü devre dışı bırakmak önceki Windows
+değerlerini geri yükler. **Her Zaman Üstte** kenarlığı, pencere hareketi ve
+görünürlük değişikliklerini Windows olaylarından takip eder.
+
 **Görünüm → Açık / Koyu Tema** modülünde **Temayı saate göre değiştir**
 ayarını açıp `HH:mm` biçiminde açık ve koyu tema saatlerini belirleyin. Plan yerel
-saati kullanır, gece yarısını aşan aralıkları destekler ve dakika başına en çok
-bir kez denetler. Zamanlama kapalıyken `Alt+Shift+L` ile manuel geçiş yapılır.
+saati kullanır ve gece yarısını aşan aralıkları destekler. Windows Görev
+Zamanlayıcısı geçiş saatlerinde, oturum açıldığında ve kilit açıldığında geçerli
+temayı uygular. WinForge kapalıyken plan çalışmaya devam eder. Zamanlamayı
+kapatmak görevi kaldırır. Modülü kapatmak ayrıca modül etkinleştirilmeden önceki
+temayı geri yükler. `Alt+Shift+L` kısayolu WinForge açıkken elle geçiş yapar.
 
 **Sistem → Varsayılan Yollar** panelinde mevcut bir hedef klasör seçip **Uygula**
 ve ardından **Konumu değiştir** düğmesine basın. Bu işlem yalnızca Windows’un
@@ -140,11 +150,13 @@ uyarı gösterilir. Monitörün OSD menüsünde DDC/CI'yi açın; bazı dock/kab
 bağlantıları bu komutları iletmez.
 İsteğe bağlı zamanlama ayarını etkinleştirerek gündüz/gece başlangıç saatlerini
 (`HH:mm`) ve iki parlaklık seviyesini belirleyin. Ayarlar modül açıkken panel
-kapalı olsa da uygulanır; gece başlangıcı gündüz başlangıcından önceyse gece
-dönemi gece yarısını aşacak şekilde hesaplanır. Desteklenmeyen ekranlar atlanır.
-İsteğe bağlı **İmleçteki ekran için parlaklık kısayolları** ayarını açınca
-`Ctrl+Alt+F11` azaltır, `Ctrl+Alt+F12` artırır. Yalnızca imlecin bulunduğu
-Windows ekranına bağlı destekli fiziksel monitörler değişir; **Kısayol adımı (%)**
+kapalı olsa da uygulanır. Modül bir sonraki geçiş saatini bekler ve Windows saat
+değişikliği, uyku dönüşü veya ekran değişikliği bildirdiğinde planı tekrar
+değerlendirir. Gece başlangıcı gündüz başlangıcından önceyse gece dönemi gece
+yarısını aşar. Desteklenmeyen ekranlar atlanır.
+İsteğe bağlı **Tüm ekranlar için parlaklık kısayolları** ayarını açınca
+`Ctrl+Alt+F11` azaltır, `Ctrl+Alt+F12` artırır. Her destekli ekran kendi
+parlaklık seviyesine göre değişir. **Kısayol adımı (%)**
 1–20 aralığında ayarlanabilir (örneğin 10'ar 10'ar). Azaltma ve artırma
 kısayollarını da ayrı ayrı değiştirebilirsiniz; `Ctrl+Alt+PageDown` gibi en az
 bir değiştirici ve bir işlem tuşu kullanın. Fare tekerleği için
@@ -217,7 +229,7 @@ Derleme gereksinimleri: Windows 10/11 (x64), .NET 10 SDK, Node.js/npm ve Visual 
 .\scripts\run.ps1
 ```
 
-Release çıktısı: `dist\WinForge.exe`
+Release ve Debug çıktısı: `dist\WinForge.exe`. `dist` kullanımda veya yazılamaz durumdaysa derleme başlatılmaz.
 (yanındaki `modules\` klasörü modülleri içerir).
 
 Ayarlar ve günlük, çalıştırılan EXE’nin yanındaki `userdata` klasöründedir.
@@ -269,14 +281,18 @@ makinelerde ayrıca doğrulanmalıdır.
 Bu özellikler **Verimlilik** altında ayrı modüllerdir:
 
 - **Tam Ekran Pencere Yönetimi:** Açık pencereler seçilen Ana + yığın, Izgara veya
-  Sütunlar yerleşimine göre otomatik dizilir.
+  Sütunlar yerleşimine göre otomatik dizilir. Windows ekran düzeni veya masaüstü
+  çalışma alanı değiştiğini bildirdiğinde yerleşim yeniden hesaplanır.
 - **FancyZones · Bölgeli Pencere Taşıma:** Pencereyi sürüklerken Shift tuşunu basılı tutun.
   Ekranda bölgeler görünür; pencereyi istediğiniz bölgenin üzerinde bırakın.
   **Pencere Kontrolü** etkinse varsayılan Alt+sol tuş sürüklemesi de bölgeleri gösterir;
   bu hareket için Shift gerekmez.
-  Yeni açılan pencereler varsayılan olarak o ekrandaki en az dolu bölgeye yerleştirilir;
-  bütün bölgeler doluysa pencere büyütülür. Bunu **Yeni pencereleri boş bölgelere
-  yerleştir** ayarından kapatabilirsiniz.
+  Yeni açılan pencereler varsayılan olarak imlecin bulunduğu monitördeki en az dolu
+  bölgeye yerleştirilir. Bölgeler dolduğunda yerleşim yeni bir turla devam eder ve
+  aynı doluluktaki bölgeler ızgara sırasına göre seçilir.
+  Pencerenin açıldığı monitörü kullanmak için **Yerleştirme davranışı → Yeni
+  pencereleri imlecin bulunduğu monitöre taşı** ayarını kapatabilirsiniz.
+  **Yeni pencereleri bölgelere yerleştir** ayarı otomatik yerleştirmeyi yönetir.
   Bölme çizgisine ayarladığınız mesafe kadar yaklaşınca komşu bölgeler birlikte
   seçilir; dört alanın kesişimine yaklaştığınızda dördü de seçilir. Fareyi
   çizgiden uzaklaştırınca tek bölge seçimine döner. Numara görünürlüğünü, etkin ve

@@ -2,6 +2,7 @@
 #include <windows.h>
 #include <cstdint>
 #include <cstddef>
+#include <iterator>
 #include <string>
 
 namespace winforge::shell {
@@ -31,8 +32,14 @@ struct alignas(8) Header {
     volatile LONG closed;
     volatile LONG lastError;
     wchar_t lastErrorMessage[256];
+    volatile LONG networkSpeedRevision;
+    std::uint32_t networkSpeedCharacters;
+    wchar_t networkSpeed[218];
 };
 static_assert(sizeof(Header) <= PayloadOffset);
+static_assert(offsetof(Header, networkSpeedRevision) == 580);
+static_assert(offsetof(Header, networkSpeedCharacters) == 584);
+static_assert(offsetof(Header, networkSpeed) == 588);
 
 class SharedSession {
     HANDLE mapping_{};
@@ -80,6 +87,18 @@ public:
         json.assign(source, length);
         MemoryBarrier();
         if (first != InterlockedCompareExchange(&header->revision, 0, 0)) return false;
+        revision = first;
+        return true;
+    }
+    bool ReadNetworkSpeed(std::wstring& json, LONG& revision) const {
+        auto header = Get();
+        auto first = InterlockedCompareExchange(&header->networkSpeedRevision, 0, 0);
+        if (first == revision || (first & 1) != 0) return false;
+        auto length = header->networkSpeedCharacters;
+        if (length > std::size(header->networkSpeed)) return false;
+        json.assign(header->networkSpeed, length);
+        MemoryBarrier();
+        if (first != InterlockedCompareExchange(&header->networkSpeedRevision, 0, 0)) return false;
         revision = first;
         return true;
     }

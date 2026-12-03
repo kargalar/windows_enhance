@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Text.Json;
 using System.Windows;
@@ -5,6 +6,7 @@ using System.Windows.Media;
 using System.Windows.Threading;
 using WinForge.Core;
 using WinForge.History;
+using HistoryStatus = Windows.ApplicationModel.DataTransfer.ClipboardHistoryItemsResultStatus;
 using Localization = WinForge.Core.Localization;
 
 namespace WinForge.FileTools.ClipboardHistory;
@@ -14,29 +16,39 @@ public sealed class ClipboardHistoryModule : ITweakModule, IAsyncTweakModule, IQ
     private const int DefaultRetentionDays = 7;
     private const string RetentionKey = "retention-days";
     private readonly string _databasePath;
+    private Func<Task<WindowsClipboardResult>>? _readWindows;
     private IModuleContext _context = null!;
     private Dispatcher _dispatcher = null!;
     private ClipboardHistoryStore? _store;
     private ClipboardHistoryMonitor? _monitor;
     private DispatcherTimer? _retention;
     private IDisposable? _hotkey;
+    private ClipboardHistoryShortcuts _shortcuts = null!;
+    private bool _alternateShortcut;
     private IFeatureUiWindow? _window;
     private Task _writes = Task.CompletedTask;
     private int _days = DefaultRetentionDays;
-    private string _query = "", _kind = "all", _error = "";
+    private string _query = "", _kind = "all", _error = "", _sourceNotice = "";
     private int _session, _request, _page = 1;
     private bool _copying, _hasNext, _loadingMore;
+    private bool _useWindows;
     private IntPtr _previousWindow;
     private List<ClipboardHistoryItem> _items = [];
+    private Task<WindowsClipboardResult>? _windowsRead;
+    private IReadOnlyList<WindowsClipboardEntry> _windowsEntries = [];
 
     public ClipboardHistoryModule() : this(Path.Combine(AppData.DirectoryPath, "ClipboardHistory", "history.db")) { }
 
-    internal ClipboardHistoryModule(string databasePath) => _databasePath = databasePath;
+    internal ClipboardHistoryModule(string databasePath, Func<Task<WindowsClipboardResult>>? readWindows = null)
+    {
+        _databasePath = databasePath;
+        _readWindows = readWindows;
+    }
 
     public string Id => "clipboard-history";
     public string Name => "Pano Geçmişi";
     public string Category => "Verimlilik";
-    public string Description => "Win+V ile kopyalanan metin ve görsellere erişin. Geçmiş bu cihazda saklanır.";
+    public string Description => "WinForge'un bu cihazda tuttuğu metin ve görsel arşivinde arama yapın.";
     public string? Warning => null;
     public bool IsActive => _monitor is not null;
     public IReadOnlyList<SettingDescriptor> Settings =>
@@ -46,11 +58,16 @@ public sealed class ClipboardHistoryModule : ITweakModule, IAsyncTweakModule, IQ
         {
             Key = RetentionKey, Label = "Otomatik silme süresi (gün)", Kind = SettingKind.Number,
             Default = DefaultRetentionDays, Min = 0, Max = 3650,
-            Description = "Bu süreden eski öğeler otomatik silinir. Süresiz saklamak için 0 girin."
+            Description = "WinForge geçmişindeki eski öğeler bu süre sonunda silinir. Süresiz saklamak için 0 girin."
         }
     ];
 
-    public void Initialize(IModuleContext context) => _context = context;
+    public void Initialize(IModuleContext context)
+    {
+        _context = context;
+        _shortcuts = ClipboardHistoryShortcuts.For(context);
+        _readWindows ??= new WindowsClipboardHistory(context.Log).ReadAsync;
+    }
 
     public void Activate()
     {
@@ -75,7 +92,8 @@ public sealed class ClipboardHistoryModule : ITweakModule, IAsyncTweakModule, IQ
         try
         {
             _monitor = new ClipboardHistoryMonitor(_context.Log, Record);
-            _hotkey = _context.Hotkeys.Register(HotkeyModifiers.Win, 'V', Toggle);
+            UpdateShortcut(_shortcuts.UseWindows);
+            _shortcuts.Changed += UpdateShortcut;
             _retention = new DispatcherTimer { Interval = TimeSpan.FromMinutes(1) };
             _retention.Tick += OnRetention;
             _retention.Start();
@@ -93,6 +111,7 @@ public sealed class ClipboardHistoryModule : ITweakModule, IAsyncTweakModule, IQ
 
     private Task Stop()
     {
+        _shortcuts.Changed -= UpdateShortcut;
         _hotkey?.Dispose();
         _hotkey = null;
         _monitor?.Dispose();
@@ -108,11 +127,24 @@ public sealed class ClipboardHistoryModule : ITweakModule, IAsyncTweakModule, IQ
         _window = null;
         _store = null;
         _items = [];
+        ResetWindowsSource();
         _page = 1;
         _hasNext = false;
         _loadingMore = false;
         return _writes;
     }
+
+    private void UpdateShortcut(bool useWindows)
+    {
+        var modifiers = HotkeyModifiers.Win | (useWindows ? HotkeyModifiers.Alt : 0u);
+        var registration = _context.Hotkeys.Register(modifiers, 'V', Toggle);
+        _hotkey?.Dispose();
+        _hotkey = registration;
+        _alternateShortcut = useWindows;
+        if (_window?.IsVisible == true) Publish();
+    }
+
+    private string Shortcut => _alternateShortcut ? "Win+Alt+V" : "Win+V";
 
     public void Apply()
     {
@@ -158,7 +190,7 @@ public sealed class ClipboardHistoryModule : ITweakModule, IAsyncTweakModule, IQ
             if (!await Task.Run(() => operation(store)).ConfigureAwait(false) || _dispatcher.HasShutdownStarted) return;
             _ = _dispatcher.BeginInvoke(() =>
             {
-                if (ReferenceEquals(_store, store) && _window?.IsVisible == true && _page == 1 && !_loadingMore) _ = RefreshAsync();
+                if (ReferenceEquals(_store, store) && _window?.IsVisible == true && !_useWindows && _page == 1 && !_loadingMore) _ = RefreshAsync();
             });
         }
         catch (Exception error) { _context.Log.Error(failure, error); }
@@ -203,6 +235,7 @@ public sealed class ClipboardHistoryModule : ITweakModule, IAsyncTweakModule, IQ
             _hasNext = false;
             _loadingMore = false;
             _items = [];
+            ResetWindowsSource();
             _copying = false;
             Publish(loading: true);
             _window.Show();
@@ -219,6 +252,7 @@ public sealed class ClipboardHistoryModule : ITweakModule, IAsyncTweakModule, IQ
     {
         ++_session;
         _window?.Hide();
+        ResetWindowsSource();
         if (Native.IsWindow(_previousWindow)) Native.SetForegroundWindow(_previousWindow);
     }
 
@@ -229,6 +263,19 @@ public sealed class ClipboardHistoryModule : ITweakModule, IAsyncTweakModule, IQ
         {
             case "clipboard-history.close":
                 Dismiss();
+                break;
+            case "clipboard-history.source":
+                var source = payload.GetProperty("source").GetString();
+                if (_copying || source is not ("local" or "windows") || _useWindows == (source == "windows")) return;
+                ResetWindowsSource();
+                _useWindows = source == "windows";
+                _page = 1;
+                _hasNext = false;
+                _items = [];
+                _error = "";
+                _loadingMore = false;
+                Publish(loading: true);
+                _ = RefreshAsync();
                 break;
             case "clipboard-history.filter":
                 _query = (payload.GetProperty("query").GetString() ?? "").Trim();
@@ -249,9 +296,19 @@ public sealed class ClipboardHistoryModule : ITweakModule, IAsyncTweakModule, IQ
                 break;
             case "clipboard-history.copy":
                 var id = payload.GetProperty("id").GetInt64();
-                if (_items.Any(item => item.Id == id)) _ = CopyAsync(id);
+                if (_copying || !_items.Any(item => item.Id == id)) return;
+                if (_useWindows) CopyWindows(id);
+                else _ = CopyAsync(id);
                 break;
         }
+    }
+
+    private void ResetWindowsSource()
+    {
+        _useWindows = false;
+        _windowsRead = null;
+        _windowsEntries = [];
+        _sourceNotice = "";
     }
 
     private async Task RefreshAsync()
@@ -263,6 +320,26 @@ public sealed class ClipboardHistoryModule : ITweakModule, IAsyncTweakModule, IQ
         var (query, kind, cutoff, language) = (_query, _kind, Cutoff, Localization.CurrentLanguage);
         try
         {
+            if (_useWindows)
+            {
+                var windows = await (_windowsRead ??= _readWindows!());
+                if (request != _request || !IsVisible(session)) return;
+                _windowsEntries = windows.Entries;
+                _sourceNotice = windows.Status switch
+                {
+                    HistoryStatus.Success => "",
+                    HistoryStatus.ClipboardHistoryDisabled => Message("Windows pano geçmişi kapalı. Windows Ayarları > Sistem > Pano bölümünden açabilirsiniz.", "Windows clipboard history is off. You can turn it on in Windows Settings > System > Clipboard."),
+                    _ => Message("Windows pano geçmişine erişilemedi.", "Windows clipboard history could not be accessed.")
+                };
+                var compare = CultureInfo.GetCultureInfo(language).CompareInfo;
+                _items = windows.Entries.Where(entry =>
+                    (kind != "text" || entry.FullText is not null) &&
+                    (kind != "image" || entry.Display.Thumbnail is not null) &&
+                    (query.Length == 0 || (entry.FullText is { } text && compare.IndexOf(text, query, CompareOptions.IgnoreCase) >= 0)))
+                    .Select(entry => entry.Display).ToList();
+                Publish();
+                return;
+            }
             var fetched = await Task.Run(() => store.List(query, kind, 0, cutoff, language));
             if (request != _request || !IsVisible(session)) return;
             _hasNext = fetched.Count > ClipboardHistoryStore.PageSize;
@@ -281,6 +358,24 @@ public sealed class ClipboardHistoryModule : ITweakModule, IAsyncTweakModule, IQ
             _error = Message("Pano geçmişi yüklenemedi.", "Clipboard history could not load.");
             Publish();
         }
+    }
+
+    private void CopyWindows(long id)
+    {
+        var entry = _windowsEntries.FirstOrDefault(entry => entry.Display.Id == id);
+        if (entry is null) return;
+        try
+        {
+            if (entry.Copy())
+            {
+                _monitor?.IgnoreCurrent();
+                Dismiss();
+                return;
+            }
+        }
+        catch (Exception error) { _context.Log.Error("Windows pano geçmişi öğesi kopyalanamadı.", error); }
+        _error = Message("Windows öğesi panoya kopyalanamadı. Geçmişi yeniden açıp tekrar deneyin.", "The Windows item could not be copied. Reopen history and try again.");
+        Publish();
     }
 
     private async Task LoadNextPageAsync()
@@ -379,8 +474,9 @@ public sealed class ClipboardHistoryModule : ITweakModule, IAsyncTweakModule, IQ
         var background = Application.Current?.TryFindResource("BgBrush") as SolidColorBrush;
         _window?.SetState(new
         {
-            session = _session, language = Localization.CurrentLanguage, appearance = background?.Color.R > 127 ? "light" : "dark",
+            session = _session, language = Localization.CurrentLanguage, appearance = background?.Color.R > 127 ? "light" : "dark", shortcut = Shortcut,
             query = _query, kind = _kind, loading, loadingMore, error = _error,
+            source = _useWindows ? "windows" : "local", sourceNotice = _sourceNotice,
             page = _page,
             hasNext = _hasNext,
             items = _items.Select(item => new
@@ -395,6 +491,6 @@ public sealed class ClipboardHistoryModule : ITweakModule, IAsyncTweakModule, IQ
 
     public IEnumerable<QuickAction> GetQuickActions(string query)
     {
-        if (IsActive) yield return new QuickAction(Id + ".open", Localization.Get(Name), "clipboard pano geçmişi Win+V", Open);
+        if (IsActive) yield return new QuickAction(Id + ".open", Localization.Get(Name), "clipboard pano geçmişi " + Shortcut, Open);
     }
 }

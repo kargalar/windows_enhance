@@ -12,15 +12,18 @@ internal static class DictationDefaults
 
 // Dispose resets a reusable module session. Native resources are freed only after inference returns.
 internal sealed class DictationClient(string? engineDirectory = null,
-    Func<DictationConfiguration, IDictationEngine>? factory = null, TimeSpan? timeout = null) : IDisposable
+    Func<DictationConfiguration, IDictationEngine>? factory = null, TimeSpan? timeout = null, TimeSpan? idleTimeout = null) : IDisposable
 {
     private readonly object state = new();
     private readonly SemaphoreSlim gate = new(1, 1);
     private CancellationTokenSource lifetime = new();
     private IDictationEngine? engine;
     private DictationConfiguration? loaded, fallbackConfiguration;
+    private bool fallbackRequiresPrompt;
+    private Timer? idleTimer;
+    private long idleDeadline;
     public string Engine { get; private set; } = "";
-    internal bool IsRunning => engine is not null;
+    internal bool IsRunning => Volatile.Read(ref engine) is not null;
 
     public Task PrepareAsync(DictationConfiguration configuration, CancellationToken token) => ExecuteAsync(null, configuration, token);
 
@@ -48,14 +51,18 @@ internal sealed class DictationClient(string? engineDirectory = null,
                 return await Task.Run(() =>
                 {
                     cancellation.ThrowIfCancellationRequested();
-                    if (configuration.Gpu && configuration.Model == fallbackConfiguration?.Model)
+                    if (configuration.Gpu && configuration.Model == fallbackConfiguration?.Model &&
+                        (!fallbackRequiresPrompt || DictationLanguages.UsesTurkishEnglishPrompt(configuration)))
                         return Run(samples, configuration with { Gpu = false }, cancellation, fallback: true);
                     try { return Run(samples, configuration, cancellation); }
-                    catch (Exception) when (configuration.Gpu && !cancellation.IsCancellationRequested)
+                    catch (Exception error) when (configuration.Gpu && !cancellation.IsCancellationRequested)
                     {
                         ReleaseEngine();
                         var text = Run(samples, configuration with { Gpu = false }, cancellation, fallback: true);
                         fallbackConfiguration = configuration;
+                        // Older CUDA libraries can still transcribe requests that need no prompt.
+                        fallbackRequiresPrompt = error is EntryPointNotFoundException &&
+                            DictationLanguages.UsesTurkishEnglishPrompt(configuration);
                         return text;
                     }
                 }, cancellation).ConfigureAwait(false);
@@ -71,6 +78,12 @@ internal sealed class DictationClient(string? engineDirectory = null,
                 lock (state)
                 {
                     if (cancellation.IsCancellationRequested) { ReleaseEngine(); fallbackConfiguration = null; }
+                    if (idleTimeout is { } idle && engine is not null)
+                    {
+                        idleDeadline = Environment.TickCount64 + (long)idle.TotalMilliseconds;
+                        idleTimer ??= new Timer(ReleaseIdleEngine);
+                        idleTimer.Change(idle, Timeout.InfiniteTimeSpan);
+                    }
                     gate.Release();
                 }
             }
@@ -94,15 +107,42 @@ internal sealed class DictationClient(string? engineDirectory = null,
         return text;
     }
 
+    private void ReleaseIdleEngine(object? _)
+    {
+        lock (state)
+        {
+            if (idleDeadline == 0) return;
+            var remaining = idleDeadline - Environment.TickCount64;
+            if (remaining > 0)
+            {
+                idleTimer?.Change(TimeSpan.FromMilliseconds(remaining), Timeout.InfiniteTimeSpan);
+                return;
+            }
+            // Active inference owns the model and restarts the timer when it finishes.
+            if (!gate.Wait(0)) return;
+            idleDeadline = 0;
+        }
+
+        try { ReleaseEngine(); }
+        catch (Exception error) { System.Diagnostics.Trace.TraceError("Idle dictation model release failed: {0}", error); }
+        finally { gate.Release(); }
+    }
+
     private void ReleaseEngine()
     {
-        engine?.Dispose(); engine = null; loaded = null; Engine = "";
+        var previous = Interlocked.Exchange(ref engine, null);
+        loaded = null;
+        Engine = "";
+        previous?.Dispose();
     }
 
     public void Dispose()
     {
         lock (state)
         {
+            idleDeadline = 0;
+            idleTimer?.Dispose();
+            idleTimer = null;
             lifetime.Cancel(); lifetime.Dispose(); lifetime = new();
             if (!gate.Wait(0)) return;
             try { ReleaseEngine(); fallbackConfiguration = null; }

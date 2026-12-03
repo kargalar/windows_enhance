@@ -1,159 +1,109 @@
-using System.Reflection;
+using System.Diagnostics;
 using System.IO;
-using System.Text.Json;
-using System.Windows;
 using System.Windows.Threading;
-using Microsoft.Web.WebView2.Wpf;
-using WinForge.App;
 using WinForge.Core;
 
 namespace WinForge.RegressionTests;
 
 internal static class NetSpeedVisibilityChecks
 {
-    internal static void Run(Action<bool, string> check)
+    internal static void RunEmbeddedLive(ModuleHost host, ITweakModule module, Action<bool, string> check)
     {
-        CheckPlacementCadence(check);
-        var serviceType = typeof(OsdWindow).Assembly.GetType("WinForge.App.ReactWindowHostService")!;
-        using var lifetime = (IDisposable)Activator.CreateInstance(serviceType, nonPublic: true)!;
-        var service = (IFeatureUiService)lifetime;
-        var panel = service.Open("net-speed-visibility-check", "net-speed-overlay", "Network speed check",
-            new(220, 38, Topmost: true, ActivateOnShow: false, Transparent: true,
-                ClickThrough: true, ShowOnOpen: false));
+        var taskbar = Native.FindWindow("Shell_TrayWnd", null);
+        Native.GetWindowThreadProcessId(taskbar, out var processId);
+        check(processId != 0, "Windows exposes the primary taskbar for the embedded indicator");
+        using var observer = ShellDiagnosticsBroker.Acquire(processId, Path.Combine(AppContext.BaseDirectory, "native"));
+        var settings = host.SettingsOf(module);
+        settings.Set("position", "Görev çubuğunun içinde");
+        settings.Set("font-size", 18);
+        settings.Set("layout", "Alt alta");
+        host.SetEnabled(module, true);
         try
         {
-            var window = (Window)panel;
-            var area = CursorPanelPlacement.WorkArea;
-            var left = area.Left + 16;
-            var top = area.Bottom - 50;
-            check(!panel.IsVisible, "Network overlay stays hidden until its position and state are ready");
-            panel.SetState(new { download = "1.0 MB/s", upload = "12 KB/s", fontSize = 11,
-                showDownload = true, showUpload = true, layout = "Yan yana" });
-            panel.SetBounds(left, top, 220, 38);
-            panel.Show();
-            CheckPosition();
+            WaitUntil(() =>
+            {
+                if (!Native.GetWindowRect(taskbar, out var bounds)) return false;
+                var nodes = observer.Session.ReadVisualTree();
+                return nodes.Any(node => node.Name == "WinForgeNetworkSpeed" && node.Visibility == "Visible" &&
+                    node.ScreenWidth > 0 && node.ScreenHeight > 0 &&
+                    node.ScreenLeft >= bounds.Left - 1 && node.ScreenLeft + node.ScreenWidth <= bounds.Right + 1 &&
+                    node.ScreenTop >= bounds.Top - 1 && node.ScreenTop + node.ScreenHeight <= bounds.Bottom + 1 &&
+                    nodes.Any(parent => parent.Handle == node.Parent && parent.Name == "SystemTrayFrameGrid"));
+            }, "The stacked internet indicator fits inside the live system tray");
+            check(FindBadge() == IntPtr.Zero, "Inside placement uses an embedded taskbar element");
 
-            var webView = (WebView2)window.Content;
-            var initialized = false;
-            PumpUntil(() => webView.CoreWebView2 is not null);
-            var core = webView.CoreWebView2;
-            core.NavigationCompleted += (_, args) =>
-            {
-                initialized = args.IsSuccess;
-                if (!args.IsSuccess) Console.WriteLine($"Network overlay navigation failed: {args.WebErrorStatus}");
-            };
-            core.ProcessFailed += (_, args) => Console.WriteLine($"Network overlay process failed: {args.ProcessFailedKind}");
-            core.WebResourceResponseReceived += (_, args) =>
-            {
-                if (args.Response.StatusCode >= 400) Console.WriteLine($"Network overlay resource failed: {args.Response.StatusCode} {args.Request.Uri}");
-            };
-            // Navigation can have completed during controller initialization.
-            PumpUntil(() => initialized || core.DocumentTitle.Length > 0);
-            Task<string>? featureContent = null;
-            var lastFeatureContent = "";
-            PumpUntil(() =>
-            {
-                featureContent ??= core.ExecuteScriptAsync("(() => { const el = document.querySelector('.network-speed-display'); return el ? el.textContent + '|' + getComputedStyle(el).display : ''; })()");
-                if (!featureContent.IsCompleted) return false;
-                var text = featureContent.GetAwaiter().GetResult();
-                lastFeatureContent = text;
-                featureContent = null;
-                return text.Contains("1.0 MB/s") && text.Contains("flex");
-            }, () => "Last feature content: " + lastFeatureContent);
-            check(true, "Lazy-loaded feature JavaScript and CSS render the native state under the production content policy");
-            var navigations = 0;
-            core.NavigationStarting += (_, _) => navigations++;
+            settings.Set("show-download", false);
+            settings.Set("show-upload", false);
+            host.Apply(module);
+            WaitUntil(() => observer.Session.ReadVisualTree().Count > 0 &&
+                observer.Session.ReadVisualTree().All(node => node.Name != "WinForgeNetworkSpeed"),
+                "Disabling both readings removes the embedded indicator");
+            settings.Set("show-download", true);
+            host.Apply(module);
+            WaitUntil(() => observer.Session.ReadVisualTree().Any(node => node.Name == "WinForgeNetworkSpeed"),
+                "Re-enabling download restores the embedded indicator");
+        }
+        finally { host.SetEnabled(module, false); }
+        WaitUntil(() => observer.Session.ReadVisualTree().Count > 0 &&
+            observer.Session.ReadVisualTree().All(node => node.Name != "WinForgeNetworkSpeed"),
+            "Disabling the module restores the tray");
 
-            for (var i = 0; i < 3; i++)
+        void WaitUntil(Func<bool> ready, string description)
+        {
+            var wait = Stopwatch.StartNew();
+            while (!ready() && wait.Elapsed < TimeSpan.FromSeconds(8)) PumpFor(TimeSpan.FromMilliseconds(50));
+            check(ready(), description);
+        }
+    }
+
+    internal static void Run(ModuleHost host, ITweakModule module, Action<bool, string> check)
+    {
+        var settings = host.SettingsOf(module);
+        settings.Set("position", "Görev çubuğunun üstünde");
+        settings.Set("interval", 3000);
+        host.SetEnabled(module, true);
+        var badge = FindBadge();
+        try
+        {
+            check(module.IsActive, "The network indicator activates through the normal module host");
+            if (badge != IntPtr.Zero)
             {
-                panel.Hide();
-                check(!panel.IsVisible, "Network overlay can hide with the taskbar");
-                panel.SetBounds(left, top, 220, 38);
-                panel.Show();
-                CheckPosition();
-                // Allow Loaded and navigation events to run after each restore.
-                PumpFor(TimeSpan.FromMilliseconds(200));
+                check(Native.IsWindowVisible(badge), "A revealed taskbar shows the native indicator");
+                Native.SetWindowPos(badge, IntPtr.Zero, 0, 0, 0, 0,
+                    Native.SWP_NOMOVE | Native.SWP_NOSIZE | Native.SWP_NOACTIVATE | 0x0004 | 0x0080);
+                PumpFor(TimeSpan.FromMilliseconds(600));
+                check(Native.IsWindowVisible(badge), "Taskbar visibility recovers independently of the network interval");
             }
-            check(navigations == 0, "Restoring the overlay preserves the loaded page without blanking or reloading");
 
-            void CheckPosition() => check(panel.IsVisible && Math.Abs(window.Left - left) < 1 &&
-                Math.Abs(window.Top - top) < 1, "Explicit network overlay bounds survive Show without cursor centering");
-        }
-        finally { panel.Close(); }
-    }
-
-    private static void CheckPlacementCadence(Action<bool, string> check)
-    {
-        var assembly = Assembly.LoadFrom(Path.Combine(AppContext.BaseDirectory, "modules", "WinForge.Modules.NetSpeed.dll"));
-        var type = assembly.GetType("WinForge.Modules.NetSpeed.NetSpeedWindow")!;
-        var revealed = type.GetMethod("IsRevealed", BindingFlags.Static | BindingFlags.NonPublic)!;
-        var screen = new RECT { Left = 1920, Right = 3840, Bottom = 1080 };
-        bool IsRevealed(RECT rect) => (bool)revealed.Invoke(null, [rect, screen])!;
-        check(!IsRevealed(new RECT { Left = 1920, Top = 1078, Right = 3840, Bottom = 1118 }),
-            "A secondary taskbar's auto-hide strip does not show the network overlay");
-        check(IsRevealed(new RECT { Left = 1920, Top = 1040, Right = 3840, Bottom = 1080 }),
-            "A revealed secondary taskbar can show the network overlay");
-        var ui = new TrackingUi();
-        var indicator = Activator.CreateInstance(type, ui)!;
-        type.GetMethod("ApplyOptions")!.Invoke(indicator, [11d, true, true, 10, "Otomatik", 3000, "Görev çubuğunun içinde", "Yan yana"]);
-        type.GetMethod("Start")!.Invoke(indicator, null);
-        try
-        {
-            ui.Window.Hide(); // Simulate a visibility loss without altering the user's taskbar.
-            var placements = ui.Window.Placements;
-            var samples = ui.Window.Samples;
+            settings.Set("show-download", false);
+            settings.Set("show-upload", false);
+            host.Apply(module);
             PumpFor(TimeSpan.FromMilliseconds(400));
-            var taskbar = Native.FindWindow("Shell_TrayWnd", null);
-            Native.GetWindowRect(taskbar, out var rect);
-            var find = type.GetMethod("FindRevealedTaskbar", BindingFlags.Static | BindingFlags.NonPublic)!;
-            var taskbarShown = (IntPtr)find.Invoke(null, null)! != IntPtr.Zero;
-            check(taskbarShown ? ui.Window.Placements > placements && ui.Window.IsVisible : !ui.Window.IsVisible,
-                taskbarShown ? "Taskbar tracking repairs visibility without waiting for the 3-second network interval"
-                    : "An auto-hidden taskbar reveal strip keeps the network indicator hidden");
-            check(ui.Window.Samples == samples, "Fast taskbar tracking does not increase network sampling or reset speed values");
-            type.GetMethod("ApplyOptions")!.Invoke(indicator, [11d, false, false, 10, "Otomatik", 3000, "Görev çubuğunun içinde", "Yan yana"]);
-            PumpFor(TimeSpan.FromMilliseconds(100));
-            check(!ui.Window.IsVisible, "Fast placement keeps the overlay hidden when both speed rows are disabled");
+            var hiddenBadge = FindBadge();
+            check(hiddenBadge == IntPtr.Zero || !Native.IsWindowVisible(hiddenBadge),
+                "Turning off both values keeps the indicator hidden across taskbar checks");
+
+            settings.Set("show-download", true);
+            host.Apply(module);
+            if (badge != IntPtr.Zero)
+                check(FindBadge() == badge && Native.IsWindowVisible(badge), "Restoring one direction reuses the native indicator");
         }
-        finally { type.GetMethod("Stop")!.Invoke(indicator, null); }
-        var stopped = ui.Window.Placements;
-        PumpFor(TimeSpan.FromMilliseconds(150));
-        check(ui.Window.Placements == stopped, "Stopping the indicator releases its fast placement timer");
+        finally { host.SetEnabled(module, false); }
+        check(!module.IsActive && FindBadge() == IntPtr.Zero, "Stopping the network module releases its indicator");
     }
 
-    private sealed class TrackingUi : IFeatureUiService
+    private static IntPtr FindBadge()
     {
-        internal TrackingWindow Window { get; } = new();
-        public IFeatureUiWindow Open(string key, string view, string title, FeatureUiWindowOptions options) => Window;
-        public IFeatureUiSurface CreateSurface(string view) => throw new NotSupportedException();
-        public Task<bool> ConfirmAsync(string title, string message, string confirmLabel = "Continue", string cancelLabel = "Cancel") => throw new NotSupportedException();
-        public Task ShowMessageAsync(string title, string message, string closeLabel = "Close") => throw new NotSupportedException();
-    }
-
-    private sealed class TrackingWindow : IFeatureUiWindow
-    {
-        internal int Placements;
-        internal int Samples;
-        public bool IsVisible { get; private set; }
-        public event Action<string, JsonElement>? MessageReceived { add { } remove { } }
-        public event Action? ClosedByHost { add { } remove { } }
-        public void Show() { Placements++; IsVisible = true; }
-        public void Hide() { Placements++; IsVisible = false; }
-        public void Close() => Hide();
-        public void Dispose() => Close();
-        public void SetBounds(double left, double top, double width, double height) { }
-        public void SetState(object state) => Samples++;
-    }
-
-    private static void PumpUntil(Func<bool> ready, Func<string>? diagnostic = null)
-    {
-        var deadline = DateTime.UtcNow.AddSeconds(15);
-        while (DateTime.UtcNow < deadline)
+        var found = IntPtr.Zero;
+        Native.EnumWindows((window, _) =>
         {
-            if (ready()) return;
-            PumpFor(TimeSpan.FromMilliseconds(20));
-        }
-        throw new TimeoutException("Network overlay WebView did not initialize. " + diagnostic?.Invoke());
+            Native.GetWindowThreadProcessId(window, out var processId);
+            if (processId != (uint)Environment.ProcessId || Native.TitleOf(window) != "WinForge Network Speed")
+                return true;
+            found = window;
+            return false;
+        }, IntPtr.Zero);
+        return found;
     }
 
     private static void PumpFor(TimeSpan duration)

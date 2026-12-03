@@ -36,6 +36,7 @@ internal sealed class TextExpansionBinding : IDisposable
     private readonly Dispatcher _dispatcher = Dispatcher.CurrentDispatcher;
     private IntPtr _hook, _target, _focus;
     private bool _sending, _spaceHeld;
+    private int _mouseRevision, _processedMouseRevision;
 
     internal static void Validate(string abbreviation)
     {
@@ -48,7 +49,7 @@ internal sealed class TextExpansionBinding : IDisposable
         _rules = rules.ToDictionary(r => r.Shortcut, StringComparer.Ordinal);
         _notify = notify;
         _callback = Handle;
-        _mouse.EventFilter = _ => { _buffer.Reset(); return false; };
+        _mouse.EventFilter = _ => { Interlocked.Increment(ref _mouseRevision); return false; };
         try
         {
             _mouse.Install();
@@ -62,6 +63,12 @@ internal sealed class TextExpansionBinding : IDisposable
     {
         if (code >= 0)
         {
+            var mouseRevision = Volatile.Read(ref _mouseRevision);
+            if (mouseRevision != _processedMouseRevision)
+            {
+                _processedMouseRevision = mouseRevision;
+                _buffer.Reset();
+            }
             var input = Marshal.PtrToStructure<KBDLLHOOKSTRUCT>(pointer);
             if ((input.flags & 0x10) != 0)
             {

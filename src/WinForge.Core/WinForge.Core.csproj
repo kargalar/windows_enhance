@@ -10,4 +10,13 @@
     <PlatformTarget>x64</PlatformTarget>
   </PropertyGroup>
 
+  <ItemGroup>
+    <Content Include="..\..\native\WinForge.Shell\bin\x64\$(Configuration)\WinForge.MouseInput.dll"
+             Link="native\WinForge.MouseInput.dll" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+  </ItemGroup>
+
+  <Target Name="BuildMouseInputFilter" BeforeTargets="PrepareForBuild" Condition="'$(DesignTimeBuild)' != 'true'">
+    <Exec Command="powershell -NoProfile -ExecutionPolicy Bypass -File &quot;$(MSBuildProjectDirectory)\..\..\scripts\build-native.ps1&quot; -Configuration &quot;$(Configuration)&quot; -MouseInputOnly" />
+  </Target>
+
 </Project>

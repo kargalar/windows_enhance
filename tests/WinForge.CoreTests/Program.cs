@@ -6,12 +6,24 @@ internal static class Program
 {
     private static int checks;
     [STAThread]
-    private static int Main()
+    private static int Main(string[] args)
     {
         var root = Path.Combine(Path.GetTempPath(), "WinForge.CoreTests", Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(root);
         try
         {
+            if (args.Contains("--theme-task-live"))
+            {
+                WindowsThemeScheduleChecks.ValidateWithTaskScheduler(Check);
+                Console.WriteLine($"PASS: {checks} Windows Task Scheduler checks.");
+                return 0;
+            }
+            if (args.Contains("--mouse-hook-live"))
+            {
+                MouseInputHookChecks.Run(Check);
+                Console.WriteLine($"PASS: {checks} native mouse hook checks.");
+                return 0;
+            }
             var trace = Path.Combine(root, "metrics.jsonl");
             Environment.SetEnvironmentVariable("WINFORGE_PERF_PATH", trace);
             var measurement = PerformanceTrace.Measure("test.duration", "core");
@@ -41,7 +53,15 @@ internal static class Program
             SettingsPersistenceChecks.Run(root, Check);
             LoggingChecks.Run(root, Check);
             NetworkPlacementChecks.Run(Check);
+            WindowsThemeScheduleChecks.Run(Check);
             InputObserverChecks.Run(Check);
+            var fullscreenMonitor = new RECT { Left = -1920, Top = -100, Right = 0, Bottom = 980 };
+            Check(FullscreenActivity.CoversMonitor(fullscreenMonitor, fullscreenMonitor),
+                "A borderless application can cover a monitor with a negative desktop origin");
+            Check(FullscreenActivity.CoversMonitor(new RECT { Left = -1918, Top = -99, Right = -1, Bottom = 978 }, fullscreenMonitor),
+                "Fullscreen matching tolerates two pixels of border or DPI rounding");
+            Check(!FullscreenActivity.CoversMonitor(new RECT { Left = -1920, Top = -100, Right = 0, Bottom = 940 }, fullscreenMonitor),
+                "A window stopping at the taskbar does not cover the monitor");
             KeyboardHookThreadChecks.Run(Check);
             JsonStateDeltaChecks.Run(Check);
             Console.WriteLine($"PASS: {checks} core checks.");

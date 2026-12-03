@@ -15,6 +15,7 @@ $Directory = (Resolve-Path -LiteralPath $Directory).Path.TrimEnd('\','/')
 $BuildDirectory = (Resolve-Path -LiteralPath $BuildDirectory).Path.TrimEnd('\','/')
 $required = @('WinForge.exe','WinForge.dll','WinForge.Core.dll','WinForge.History.dll','WinForge.runtimeconfig.json','WinForge.deps.json','wwwroot/index.html','dictation/cpu/WinForge.Whisper.dll')
 $required += @('ShellHost.exe','ShellTap.dll','ContextMenuTap.dll','ExplorerNavigationTap.dll','FolderDialogTap.dll','FolderSizeHost.exe','FolderSizeTap.dll') | ForEach-Object { 'native/WinForge.' + $_ }
+$required += 'native/WinForge.MouseInput.dll'
 $required += @('Taskbar','AlwaysOnTop','TextGrabber','NetSpeed','Tiling','Extras','WindowControl','FileTools','Capture') | ForEach-Object { 'modules/WinForge.Modules.' + $_ + '.dll' }
 $html = Get-Content -LiteralPath (Join-Path $Directory 'wwwroot/index.html') -Raw -Encoding UTF8
 $assets = @([regex]::Matches($html, '(?:src|href)="(?:\./)?(assets/[^"?]+)"') | ForEach-Object { 'wwwroot/' + $_.Groups[1].Value })

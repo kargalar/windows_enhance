@@ -122,19 +122,21 @@ internal static class StartMenuPlacementChecks
         {
             lifecycle.Activate();
             var openings = (System.Collections.IDictionary)openingsField.GetValue(lifecycle)!;
+            var timer = (DispatcherTimer)timerField.GetValue(lifecycle)!;
+            check(!timer.IsEnabled, "Closed Start and Search surfaces do not poll pointer position");
             onEvent.Invoke(lifecycle, [new WindowEventObserver.WindowEvent(0x8018, fixture.Handle)]);
-            check(openings.Contains(fixture.Handle), "Uncloaking Start begins a placement session without a SHOW event");
+            check(openings.Contains(fixture.Handle) && timer.IsEnabled, "Uncloaking starts pointer following without a SHOW event");
             var firstOpening = openings[fixture.Handle];
             onEvent.Invoke(lifecycle, [new WindowEventObserver.WindowEvent(WindowEventObserver.Foreground, fixture.Handle)]);
             check(ReferenceEquals(firstOpening, openings[fixture.Handle]), "Repeated foreground events retain the same opening");
             onEvent.Invoke(lifecycle, [new WindowEventObserver.WindowEvent(0x8017, fixture.Handle)]);
-            check(openings.Count == 0, "Cloaking closes the placement session even while WS_VISIBLE remains set");
+            check(openings.Count == 0 && !timer.IsEnabled, "Cloaking stops pointer following even while WS_VISIBLE remains set");
             onEvent.Invoke(lifecycle, [new WindowEventObserver.WindowEvent(0x8018, fixture.Handle)]);
             check(openings.Contains(fixture.Handle) && !ReferenceEquals(firstOpening, openings[fixture.Handle]),
                 "Reopening the same Start window captures a new monitor selection");
             onEvent.Invoke(lifecycle, [new WindowEventObserver.WindowEvent(WindowEventObserver.Foreground, new IntPtr(123))]);
             check(openings.Contains(fixture.Handle), "A foreground change does not stop tracking an open Start window");
-            check(((DispatcherTimer)timerField.GetValue(lifecycle)!).IsEnabled, "Foreground fallback remains enabled between shell events");
+            check(timer.IsEnabled, "Pointer following continues while Start remains open behind another foreground window");
         }
         finally { lifecycle.Deactivate(); }
 

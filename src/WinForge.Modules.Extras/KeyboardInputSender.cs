@@ -1,4 +1,5 @@
 using System.Runtime.InteropServices;
+using WinForge.Core;
 
 namespace WinForge.Modules.Extras;
 
@@ -41,6 +42,17 @@ internal static class KeyboardInputSender
         public IntPtr ExtraInfo;
     }
 
-    [DllImport("user32.dll", SetLastError = true)]
-    internal static extern uint SendInput(uint count, INPUT[] inputs, int size);
+    internal static uint SendInput(uint count, INPUT[] inputs, int size)
+    {
+        for (var index = 0; index < count; index++)
+        {
+            ref var input = ref inputs[index];
+            if (input.Type == 1 && HotkeyService.IsVolumeKey(input.Union.Keyboard.VirtualKey))
+                input.Union.Keyboard.ExtraInfo = (IntPtr)HotkeyService.GeneratedVolumeKeyMarker;
+        }
+        return SendNativeInput(count, inputs, size);
+    }
+
+    [DllImport("user32.dll", EntryPoint = "SendInput", SetLastError = true)]
+    private static extern uint SendNativeInput(uint count, INPUT[] inputs, int size);
 }

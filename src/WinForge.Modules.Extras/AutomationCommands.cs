@@ -95,6 +95,7 @@ internal static class AutomationCommands
         var name = parts[^1];
         name = name.ToLowerInvariant() switch
         {
+            "esc" => "Escape",
             "-" or "minus" => "OemMinus",
             "+" or "=" or "equal" => "OemPlus",
             "," or "comma" => "OemComma",

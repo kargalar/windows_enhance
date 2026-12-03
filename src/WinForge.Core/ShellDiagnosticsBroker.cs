@@ -25,6 +25,7 @@ public static class ShellDiagnosticsBroker
     {
         internal ShellDiagnosticsSession Session { get; } = session;
         internal Dictionary<Guid, IReadOnlyList<ShellStyleRule>> Rules { get; } = [];
+        internal Guid? NetworkSpeedOwner { get; set; }
         internal int References { get; set; }
         internal int Apply() => Session.Apply(true, Rules.Values.SelectMany(rules => rules).ToArray());
     }
@@ -50,20 +51,36 @@ public static class ShellDiagnosticsBroker
             }
         }
 
+        public void SetNetworkSpeed(ShellNetworkSpeed state)
+        {
+            lock (Gate)
+            {
+                ObjectDisposedException.ThrowIf(_disposed, this);
+                if (!_entry.Session.IsConnected) throw new InvalidOperationException("Windows kabuk bağlantısı kesildi; özellik yeniden bağlanmalı.");
+                _entry.Session.SetNetworkSpeed(state);
+                _entry.NetworkSpeedOwner = _owner;
+            }
+        }
+
         public void Dispose()
         {
             lock (Gate)
             {
                 if (_disposed) return;
                 _disposed = true;
-                _entry.Rules.Remove(_owner);
+                var hadRules = _entry.Rules.Remove(_owner);
+                if (_entry.NetworkSpeedOwner == _owner)
+                {
+                    _entry.NetworkSpeedOwner = null;
+                    if (_entry.Session.IsConnected) _entry.Session.SetNetworkSpeed(null);
+                }
                 if (--_entry.References == 0)
                 {
                     if (Entries.TryGetValue(_processId, out var current) && ReferenceEquals(current, _entry))
                         Entries.Remove(_processId);
                     _entry.Session.Dispose();
                 }
-                else if (_entry.Session.IsConnected) _entry.Apply();
+                else if (hadRules && _entry.Session.IsConnected) _entry.Apply();
             }
         }
     }

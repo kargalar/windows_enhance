@@ -8,15 +8,6 @@ import { ClipboardHistoryView, type ClipboardHistoryState } from './ClipboardHis
 
 const islandToolViews = new Set(['nashi', 'nashi-settings', 'nashi-setup', 'nashi-metadata-editor', 'nashi-pdf-organizer', 'clipboard-shelf', 'clipboard-settings', 'clipboard-prompt', 'clipboard-preview', 'nashi-tool-editor', 'nashi-progress', 'nashi-qr-results', 'clipboard-recording-trim']);
 
-type NetSpeedState = {
-  download: string;
-  upload: string;
-  fontSize: number;
-  showDownload: boolean;
-  showUpload: boolean;
-  layout: string;
-};
-
 type SpectrumState = {
   levels: number[];
   visible: boolean;
@@ -432,15 +423,6 @@ function NashiView({ state }: { state: NashiState }) {
   </div>;
 }
 
-const previewNetSpeed: NetSpeedState = {
-  download: 'â†“ 12.4 MB/s',
-  upload: 'â†‘ 860 KB/s',
-  fontSize: 11,
-  showDownload: true,
-  showUpload: true,
-  layout: 'Yan yana',
-};
-
 const previewSpectrum: SpectrumState = {
   levels: Array.from({ length: 24 }, (_, index) => 0.18 + Math.abs(Math.sin(index * 0.63)) * 0.75),
   visible: true,
@@ -590,13 +572,9 @@ export function FeatureApp({ view }: { view: string }) {
     if (!bridge) {
       if (view === 'default-paths' || view === 'default-apps') return;
       if (import.meta.env.DEV) {
-        const preview = view === 'net-speed-overlay'
-          ? previewNetSpeed
-          : view === 'taskbar-audio-visualizer'
-            ? previewSpectrum
-            : view === 'media-flyout'
-              ? previewMedia
-            : previewOsd;
+        const preview = view === 'taskbar-audio-visualizer'
+          ? previewSpectrum
+          : view === 'media-flyout' ? previewMedia : previewOsd;
         setState(preview);
       }
       return;
@@ -1013,16 +991,6 @@ export function FeatureApp({ view }: { view: string }) {
     const lockKeys = state as unknown as LockKeysState | null;
     return <div className="feature-root feature-root-transparent">
       {lockKeys && <div className="lock-keys-card"><span className={`lock-keys-indicator ${lockKeys.enabled ? 'enabled' : ''}`}>{lockKeys.enabled ? '●' : '○'}</span><div><strong>{lockKeys.key}</strong><span>{lockKeys.enabled ? 'Açık' : 'Kapalı'}</span></div></div>}
-    </div>;
-  }
-
-  if (view === 'net-speed-overlay') {
-    const network = state as unknown as NetSpeedState | null;
-    return <div className={`feature-root feature-root-transparent ${import.meta.env.DEV ? 'feature-root-preview' : ''}`}>
-      {network && (network.showDownload || network.showUpload) && <div className={`network-speed-display ${network.layout === 'Alt alta' ? 'network-speed-stacked' : ''}`} style={{ fontSize: network.fontSize }}>
-        {network.showDownload && <span className="network-speed-value download-value">{network.download}</span>}
-        {network.showUpload && <span className="network-speed-value upload-value">{network.upload}</span>}
-      </div>}
     </div>;
   }
 

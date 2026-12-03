@@ -14,6 +14,7 @@ internal static class WindowControlParityChecks
     private const long FixtureStyle = 0x10CF0000; // WS_VISIBLE | WS_OVERLAPPEDWINDOW.
     private const uint RemoveMessage = 1;
     private const string HorizontalScrollProperty = "WinForge.Fixture.HorizontalScroll";
+    private const string SlowCaptionProperty = "WinForge.Fixture.SlowCaption";
     private const int GrantForegroundMessage = 0x8122;
     private const string FixtureOwnerVariable = "WINFORGE_FIXTURE_OWNER_PID";
     private static readonly WindowProcedure FixtureProcedure = HandleFixtureMessage;
@@ -53,7 +54,30 @@ internal static class WindowControlParityChecks
             WindowControlModule.ActionMenuEntries.All(entry => entry.Value is not (WindowAction.ActionMenu or WindowAction.None)),
             "Default middle button opens our own actionable catalogue while the Windows system menu remains explicitly available");
         TestInProcessGestures(module.ReadOptions(), check);
+        TestSharedBorderActivation(check);
         TestOwnedWindows(check);
+    }
+
+    private static void TestSharedBorderActivation(Action<bool, string> check)
+    {
+        var altHeld = false;
+        using var borders = new SharedBorderResize((_, _) => [], key => key is 0x12 or 0xA4 && altHeld);
+        var timer = (System.Windows.Threading.DispatcherTimer)typeof(SharedBorderResize)
+            .GetField("timer", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(borders)!;
+        var dispatcher = timer.Dispatcher;
+        void Key(int message, uint vkCode)
+        {
+            borders.ObserveKey(message, new KBDLLHOOKSTRUCT { vkCode = vkCode });
+            if (vkCode == 0xA4) altHeld = message == Native.WM_SYSKEYDOWN;
+            dispatcher.Invoke(System.Windows.Threading.DispatcherPriority.Background, new Action(() => { }));
+        }
+
+        Key(Native.WM_KEYDOWN, 0x41);
+        check(!timer.IsEnabled, "Shared borders remain idle when Windows reports an unrelated key");
+        Key(Native.WM_SYSKEYDOWN, 0xA4);
+        check(timer.IsEnabled, "A Windows Alt press starts shared border tracking");
+        Key(Native.WM_SYSKEYUP, 0xA4);
+        check(!timer.IsEnabled, "Releasing Alt stops tracking when no shared resize is active");
     }
 
     private static void TestInProcessGestures(WindowControlOptions options, Action<bool, string> check)
@@ -339,6 +363,7 @@ internal static class WindowControlParityChecks
             actions.Execute(first, WindowAction.RaiseLower, overlap, options, 1);
             check(WaitUntil(() => Native.GetForegroundWindow() == first), "Directional raise/lower brings the selected actual window to the foreground");
 
+            PreparePopupForeground(first);
             var popupSelection = Task.Run(() => SelectSecondOwnedPopup());
             var stackChoice = actions.ShowWindowList(first, overlap, stacked: true);
             var stackSelected = popupSelection.GetAwaiter().GetResult();
@@ -349,6 +374,7 @@ internal static class WindowControlParityChecks
                     $": selector={stackSelected}, command={stackChoice.Command}, chosen={stackChoice.Window}, activated={stackChoice.Activated}, expected={second}, {_popupSelectionDiagnostic}, {ForegroundDiagnostic("stack-list-result")}"));
             ShowWindowAsync(second, Minimize);
             WaitUntil(() => Native.IsIconic(second));
+            PreparePopupForeground(first);
             var allWindowSelection = Task.Run(() => SelectSecondOwnedPopup());
             var allChoice = actions.ShowWindowList(first, overlap, stacked: false);
             var allSelected = allWindowSelection.GetAwaiter().GetResult();
@@ -431,7 +457,8 @@ internal static class WindowControlParityChecks
         DoublePress(engine, first, WindowAction.Move, point, new(Control: true));
         check(WaitUntil(() => Native.IsIconic(first)), "Ctrl move double-click minimizes the actual selected window");
         ShowWindowAsync(first, Restore);
-        WaitUntil(() => !Native.IsIconic(first));
+        check(WaitUntil(() => !Native.IsIconic(first) && Bounds(first) == original),
+            "The native fixture finishes restoring its original bounds before the next gesture");
 
         var corner = new POINT(original.Right - 2, original.Bottom - 2);
         DoublePress(engine, first, WindowAction.Resize, corner, new());
@@ -490,10 +517,7 @@ internal static class WindowControlParityChecks
     private static void TestTitlebarBindings(IntPtr window, WindowControlOptions options, List<Exception> errors, Action<bool, string> check)
     {
         var original = Bounds(window);
-        var dpi = Native.GetDpiForWindow(window);
-        var captionY = original.Y + GetSystemMetricsForDpi(SizeFrameHeightMetric, dpi) + GetSystemMetricsForDpi(PaddedBorderMetric, dpi) +
-            GetSystemMetricsForDpi(CaptionHeightMetric, dpi) / 2;
-        var caption = new POINT(original.X + 80, captionY);
+        var caption = CaptionPoint(window);
         var actions = new Dictionary<string, WindowAction>(options.Actions)
         {
             ["MMBT"] = WindowAction.ToggleTopmost,
@@ -505,7 +529,7 @@ internal static class WindowControlParityChecks
         check(engine.TitlebarAction(window, caption, "MMB", activated: false, alternate: false) == WindowAction.ToggleTopmost,
             "Native caption hit-testing resolves an unmodified titlebar button binding");
         check(engine.TitlebarAction(window, new POINT(original.X + original.Width / 2, original.Y + original.Height / 2), "MMB", false, false) == WindowAction.None &&
-            engine.TitlebarAction(window, new POINT(original.Right - 20, captionY), "MMB", false, false) == WindowAction.None,
+            engine.TitlebarAction(window, new POINT(original.Right - 20, caption.Y), "MMB", false, false) == WindowAction.None,
             "Native titlebar bindings protect client content and caption buttons");
         engine.Execute(window, engine.TitlebarAction(window, caption, "MMB", false, false), caption);
         check(WaitUntil(() => ((long)Native.GetWindowLongPtr(window, Native.GWL_EXSTYLE) & Native.WS_EX_TOPMOST) != 0),
@@ -526,6 +550,60 @@ internal static class WindowControlParityChecks
         engine.Update(titlebar with { TitlebarMode = "Kapalı" });
         check(engine.TitlebarAction(window, caption, "MMB", false, false) == WindowAction.None,
             "Disabling titlebar bindings leaves native caption input alone");
+    }
+
+    private static POINT CaptionPoint(IntPtr window)
+    {
+        var bounds = Bounds(window);
+        var dpi = Native.GetDpiForWindow(window);
+        return new(bounds.X + 80, bounds.Y + GetSystemMetricsForDpi(SizeFrameHeightMetric, dpi) +
+            GetSystemMetricsForDpi(PaddedBorderMetric, dpi) + GetSystemMetricsForDpi(CaptionHeightMetric, dpi) / 2);
+    }
+
+    internal static void RunMouseLatency(Action<bool, string> check)
+    {
+        using var fixture = StartFixture();
+        try
+        {
+            var window = WaitForWindow(fixture.Id, 0);
+            check(window != IntPtr.Zero, "Slow caption fixture creates a native test window");
+            var module = new WindowControlModule();
+            module.Initialize(new SettingsContext());
+            var options = module.ReadOptions() with
+            {
+                TitlebarMode = "Her zaman",
+                Actions = new Dictionary<string, WindowAction> { ["MMBT"] = WindowAction.ToggleTopmost }
+            };
+            Native.SetWindowPos(window, Native.HWND_TOPMOST, 0, 0, 0, 0, Native.SWP_NOMOVE | Native.SWP_NOSIZE | Native.SWP_NOACTIVATE);
+            var caption = CaptionPoint(window);
+            using var engine = new WindowControlEngine(options, exception => throw new InvalidOperationException("Caption probe failed.", exception),
+                candidates: (_, _) => [], hoverCursor: () => caption, windowAtPoint: _ => window);
+            check(engine.TitlebarAction(window, caption, "MMB", activated: false, alternate: false) == WindowAction.ToggleTopmost,
+                "Windows reports the test window's fixed point as a native caption");
+            engine.Start();
+            SetProp(window, SlowCaptionProperty, new IntPtr(1));
+            check(PumpUntil(() => GetProp(window, SlowCaptionProperty) == new IntPtr(2)), "The hover worker probes the slow caption window");
+            var input = new MSLLHOOKSTRUCT { pt = caption };
+            var started = Stopwatch.GetTimestamp();
+            var consumed = Enumerable.Range(0, 32).Count(_ => engine.ProcessMouseInput(Native.WM_MBUTTONDOWN, input));
+            var elapsed = Stopwatch.GetElapsedTime(started).TotalMilliseconds;
+            check(consumed == 0 && elapsed < 100,
+                $"32 mouse filter calls pass through in {elapsed:F2} ms while the caption window is slow");
+
+            RemoveProp(window, SlowCaptionProperty);
+            var pressed = false;
+            check(PumpUntil(() => pressed || (pressed = engine.ProcessMouseInput(Native.WM_MBUTTONDOWN, input))) &&
+                  engine.ProcessMouseInput(Native.WM_MBUTTONUP, input),
+                "After the caption responds, its current hit consumes the matching press and release");
+            check(!engine.ProcessMouseInput(Native.WM_MBUTTONDOWN, new MSLLHOOKSTRUCT { pt = new POINT(caption.X, caption.Y + 90) }),
+                "A cached caption result never consumes a click on a different point");
+            check(PumpUntil(() => ((long)Native.GetWindowLongPtr(window, Native.GWL_EXSTYLE) & Native.WS_EX_TOPMOST) == 0),
+                "The queued caption action executes and changes the target window");
+        }
+        finally
+        {
+            if (!fixture.HasExited) { fixture.Kill(entireProcessTree: false); fixture.WaitForExit(3000); }
+        }
     }
 
     private static void TestOriginalActionSemantics(IntPtr window, WindowControlOptions options, List<Exception> errors, Action<bool, string> check)
@@ -632,6 +710,7 @@ internal static class WindowControlParityChecks
         var original = Bounds(window);
         var point = new POINT(original.X + 2, original.Y + 2);
         using var engine = new WindowControlEngine(options, errors.Add);
+        PreparePopupForeground(window);
         var selection = Task.Run(SelectSecondOwnedPopup);
         var chosen = engine.ShowActionMenu(window, point, new());
         var selected = selection.GetAwaiter().GetResult();
@@ -812,68 +891,21 @@ internal static class WindowControlParityChecks
     private static bool GrantFixtureForeground(IntPtr window, out string diagnostic)
     {
         diagnostic = "";
-        var editor = new System.Windows.Controls.TextBox();
-        var seed = new System.Windows.Window
+        if (SendWindowMessageTimeout(window, GrantForegroundMessage, new IntPtr(Environment.ProcessId), IntPtr.Zero,
+            Native.SMTO_ABORTIFHUNG, 500, out var granted) == IntPtr.Zero || (granted != new IntPtr(1) && granted != new IntPtr(2)))
         {
-            Title = "WinForge foreground setup fixture", Width = 200, Height = 90, Content = editor,
-            ShowInTaskbar = false, WindowStartupLocation = System.Windows.WindowStartupLocation.CenterScreen
-        };
-        try
-        {
-            seed.Show();
-            var seedHandle = new System.Windows.Interop.WindowInteropHelper(seed).Handle;
-            var foreground = Native.GetForegroundWindow();
-            var currentThread = GetCurrentThreadId();
-            var foregroundThread = Native.GetWindowThreadProcessId(foreground, out _);
-            if (foreground != IntPtr.Zero && SendWindowMessageTimeout(foreground, 0, IntPtr.Zero, IntPtr.Zero,
-                Native.SMTO_ABORTIFHUNG, 150, out _) == IntPtr.Zero)
-            { diagnostic = ForegroundDiagnostic("foreground-unresponsive"); return false; }
-            var attached = foregroundThread != 0 && foregroundThread != currentThread && AttachThreadInput(currentThread, foregroundThread, true);
-            try
-            {
-                // Attach only to focus a test window on this very UI thread; never focus
-                // a foreign child while borrowing the foreground thread's input queue.
-                Native.SetForegroundWindow(seedHandle);
-                seed.Activate();
-                editor.Focus();
-                System.Windows.Input.Keyboard.Focus(editor);
-            }
-            finally { if (attached) AttachThreadInput(currentThread, foregroundThread, false); }
-            if (Native.GetForegroundWindow() != seedHandle)
-            { diagnostic = ForegroundDiagnostic("parent-seed-not-foreground"); return false; }
-            // Becoming foreground through an attached queue does not by itself make
-            // this process the recipient of the last input event. Deliver benign
-            // input only after checking our own editor is the actual foreground.
-            ForegroundInput[] input =
-            [
-                new() { Type = 1, Keyboard = new() { ScanCode = 'x', Flags = 4 } },
-                new() { Type = 1, Keyboard = new() { ScanCode = 'x', Flags = 6 } }
-            ];
-            if (SendInput((uint)input.Length, input, Marshal.SizeOf<ForegroundInput>()) != input.Length ||
-                !PumpUntil(() => editor.Text == "x"))
-            { diagnostic = ForegroundDiagnostic("owned-seed-input-not-delivered"); return false; }
-            Native.GetWindowThreadProcessId(window, out var childProcess);
-            var parentGrant = AllowSetForegroundWindow(childProcess);
-            var parentGrantError = Marshal.GetLastWin32Error();
-            Native.SetForegroundWindow(window);
-            SendWindowMessageTimeout(window, 0, IntPtr.Zero, IntPtr.Zero, Native.SMTO_ABORTIFHUNG, 150, out _);
-            if (SendWindowMessageTimeout(window, GrantForegroundMessage, new IntPtr(Environment.ProcessId), IntPtr.Zero,
-                Native.SMTO_ABORTIFHUNG, 500, out var granted) == IntPtr.Zero || (granted != new IntPtr(1) && granted != new IntPtr(2)))
-            {
-                diagnostic = ForegroundDiagnostic($"child-grant-result={granted}, child={childProcess}, parentGrant={parentGrant}, parentGrantError={parentGrantError}");
-                return false;
-            }
-            seed.Close();
-            if (Native.GetForegroundWindow() != window)
-            {
-                Native.SetForegroundWindow(window);
-                SendWindowMessageTimeout(window, 0, IntPtr.Zero, IntPtr.Zero, Native.SMTO_ABORTIFHUNG, 150, out _);
-            }
-            if (Native.GetForegroundWindow() == window) return true;
-            diagnostic = ForegroundDiagnostic("child-not-foreground-after-seed-close");
+            diagnostic = ForegroundDiagnostic($"child-grant-result={granted}");
             return false;
         }
-        finally { if (seed.IsVisible) seed.Close(); }
+        if (Native.GetForegroundWindow() == window) return true;
+        diagnostic = ForegroundDiagnostic("child-no-longer-foreground");
+        return false;
+    }
+
+    private static void PreparePopupForeground(IntPtr window)
+    {
+        if (!GrantFixtureForeground(window, out var diagnostic))
+            throw new InvalidOperationException("The native popup fixture could not acquire foreground: " + diagnostic);
     }
 
     private static bool PumpUntil(Func<bool> condition)
@@ -960,7 +992,8 @@ internal static class WindowControlParityChecks
             PlaySound(audio, IntPtr.Zero, 0x000F); // SND_ASYNC | SND_NODEFAULT | SND_MEMORY | SND_LOOP.
             for (var index = 0; index < 2; index++)
             {
-                var handle = CreateWindowEx(0, FixtureClassName, FixturePrefix + Environment.ProcessId + "." + index,
+                // Keep the running desktop's tiling rules from repositioning regression fixtures.
+                var handle = CreateWindowEx(Native.WS_EX_TOOLWINDOW, FixtureClassName, FixturePrefix + Environment.ProcessId + "." + index,
                     FixtureStyle, 100 + index * 80, 100 + index * 60, 640, 480, IntPtr.Zero, IntPtr.Zero, instance, IntPtr.Zero);
                 if (handle == IntPtr.Zero) return 2;
                 windows.Add(handle);
@@ -1013,45 +1046,44 @@ internal static class WindowControlParityChecks
     private static bool SelectSecondOwnedPopup()
     {
         var selected = false;
+        var nextNavigation = 0L;
         _popupSelectionDiagnostic = "owned-popup-not-observed";
-        Native.GetCursorPos(out var originalCursor);
-        POINT? menuPoint = null;
-        try
+        WaitUntil(() =>
         {
-            WaitUntil(() =>
-            {
-                var popup = FindOwnedPopup("#32768");
-                if (popup == IntPtr.Zero) return false;
-                var owner = FindOwnedPopup(WindowMenuOwner.ClassName, WindowMenuOwner.Title);
-                if (owner == IntPtr.Zero || Native.GetForegroundWindow() != owner)
-                { _popupSelectionDiagnostic = ForegroundDiagnostic($"own-popup-owner-not-foreground, owner={owner}, popup={popup}"); return false; }
-                var info = new MenuBarInformation { Size = (uint)Marshal.SizeOf<MenuBarInformation>() };
-                if (!GetMenuBarInfo(popup, -4, 0, ref info) || info.Menu == IntPtr.Zero ||
-                    !GetMenuItemRect(IntPtr.Zero, info.Menu, 1, out var rectangle) || GetMenuItemId(info.Menu, 1) != 2)
-                { _popupSelectionDiagnostic = ForegroundDiagnostic("owned-popup-second-item-unavailable"); return false; }
-                var point = new POINT((rectangle.Left + rectangle.Right) / 2, (rectangle.Top + rectangle.Bottom) / 2);
-                if (rectangle.Right <= rectangle.Left || rectangle.Bottom <= rectangle.Top || !Native.SetCursorPos(point.X, point.Y))
-                { _popupSelectionDiagnostic = ForegroundDiagnostic("owned-popup-item-position-unavailable"); return false; }
-                menuPoint = point;
-                if (Native.WindowFromPoint(point) != popup || Native.GetForegroundWindow() != owner)
-                { _popupSelectionDiagnostic = ForegroundDiagnostic("owned-popup-item-not-under-pointer"); return false; }
-                ForegroundInput[] input = [new() { Mouse = new() { Flags = 2 } }, new() { Mouse = new() { Flags = 4 } }];
-                selected = SendInput((uint)input.Length, input, Marshal.SizeOf<ForegroundInput>()) == input.Length;
-                _popupSelectionDiagnostic = selected ? "owned-popup-item2-click-delivered" : ForegroundDiagnostic("owned-popup-item2-click-rejected");
-                return selected;
-            });
-            if (selected && WaitUntil(() => FindOwnedPopup(WindowMenuOwner.ClassName, WindowMenuOwner.Title) == IntPtr.Zero)) return true;
-            // TrackPopupMenu owns a modal loop. A failed selector must terminate only
-            // this test process's menu instead of leaving the entire test run blocked.
+            var popup = FindOwnedPopup("#32768");
+            if (popup == IntPtr.Zero) return false;
             var owner = FindOwnedPopup(WindowMenuOwner.ClassName, WindowMenuOwner.Title);
-            if (owner != IntPtr.Zero) Native.PostMessage(owner, 0x001F, IntPtr.Zero, IntPtr.Zero); // WM_CANCELMODE.
-            return false;
-        }
-        finally
-        {
-            if (menuPoint is { } placed && Native.GetCursorPos(out var current) && current.X == placed.X && current.Y == placed.Y)
-                Native.SetCursorPos(originalCursor.X, originalCursor.Y);
-        }
+            if (owner == IntPtr.Zero || Native.GetForegroundWindow() != owner)
+            { _popupSelectionDiagnostic = ForegroundDiagnostic($"own-popup-owner-not-foreground, owner={owner}, popup={popup}"); return false; }
+            var info = new MenuBarInformation { Size = (uint)Marshal.SizeOf<MenuBarInformation>() };
+            if (!GetMenuBarInfo(popup, -4, 0, ref info) || info.Menu == IntPtr.Zero || GetMenuItemId(info.Menu, 1) != 2)
+            { _popupSelectionDiagnostic = ForegroundDiagnostic("owned-popup-second-item-unavailable"); return false; }
+
+            const uint byPosition = 0x0400;
+            const uint highlighted = 0x0080;
+            var item = GetMenuState(info.Menu, 1, byPosition);
+            if (item == uint.MaxValue || (item & highlighted) == 0)
+            {
+                _popupSelectionDiagnostic = "owned-popup-second-item-not-highlighted";
+                var now = Environment.TickCount64;
+                if (now >= nextNavigation)
+                {
+                    Native.PostMessage(owner, Native.WM_KEYDOWN, new IntPtr(0x28), new IntPtr(1)); // Down
+                    nextNavigation = now + 50;
+                }
+                return false;
+            }
+
+            selected = Native.PostMessage(owner, Native.WM_KEYDOWN, new IntPtr(0x0D), new IntPtr(1)); // Enter
+            _popupSelectionDiagnostic = selected ? "owned-popup-item2-keys-queued" : ForegroundDiagnostic("owned-popup-item2-keys-rejected");
+            return selected;
+        });
+        if (selected && WaitUntil(() => FindOwnedPopup(WindowMenuOwner.ClassName, WindowMenuOwner.Title) == IntPtr.Zero)) return true;
+        // TrackPopupMenu owns a modal loop. A failed selector must terminate only
+        // this test process's menu instead of leaving the entire test run blocked.
+        var remainingOwner = FindOwnedPopup(WindowMenuOwner.ClassName, WindowMenuOwner.Title);
+        if (remainingOwner != IntPtr.Zero) Native.PostMessage(remainingOwner, 0x001F, IntPtr.Zero, IntPtr.Zero); // WM_CANCELMODE.
+        return false;
     }
 
     private static IntPtr FindOwnedPopup(string className, string? title = null)
@@ -1078,10 +1110,22 @@ internal static class WindowControlParityChecks
 
     private static IntPtr HandleFixtureMessage(IntPtr window, uint message, nuint wParam, nint lParam)
     {
+        if (message == 0x0084 && GetProp(window, SlowCaptionProperty) != IntPtr.Zero)
+        {
+            SetProp(window, SlowCaptionProperty, new IntPtr(2));
+            Thread.Sleep(200);
+        }
         if (message == GrantForegroundMessage)
         {
             if (_fixtureOwnerProcess == 0 || wParam != _fixtureOwnerProcess) return new IntPtr(-1);
-            if (!Native.SetForegroundWindow(window)) return new IntPtr(-2);
+            var current = GetCurrentThreadId();
+            var foreground = Native.GetWindowThreadProcessId(Native.GetForegroundWindow(), out _);
+            var attached = foreground != 0 && foreground != current && AttachThreadInput(current, foreground, true);
+            try
+            {
+                if (!Native.SetForegroundWindow(window)) return new IntPtr(-2);
+            }
+            finally { if (attached) AttachThreadInput(current, foreground, false); }
             Native.GetWindowThreadProcessId(Native.GetForegroundWindow(), out var foregroundProcess);
             if (foregroundProcess != Environment.ProcessId) return new IntPtr(-3);
             // Foreground ownership is the observable prerequisite; retain the grant
@@ -1101,27 +1145,6 @@ internal static class WindowControlParityChecks
     private struct Message { public IntPtr Window; public uint Id; public nuint WParam; public nint LParam; public uint Time; public POINT Point; public uint Private; }
     [StructLayout(LayoutKind.Sequential)]
     private struct ClientCreate { public IntPtr Menu; public uint FirstChild; }
-    [StructLayout(LayoutKind.Explicit, Size = 40)]
-    private struct ForegroundInput
-    {
-        [FieldOffset(0)] public uint Type;
-        [FieldOffset(8)] public ForegroundKeyboardInput Keyboard;
-        [FieldOffset(8)] public ForegroundMouseInput Mouse;
-    }
-    [StructLayout(LayoutKind.Sequential)]
-    private struct ForegroundKeyboardInput
-    {
-        public ushort VirtualKey, ScanCode;
-        public uint Flags, Time;
-        public IntPtr ExtraInfo;
-    }
-    [StructLayout(LayoutKind.Sequential)]
-    private struct ForegroundMouseInput
-    {
-        public int X, Y;
-        public uint Data, Flags, Time;
-        public IntPtr ExtraInfo;
-    }
     [StructLayout(LayoutKind.Sequential)]
     private struct MenuBarInformation
     {
@@ -1161,15 +1184,15 @@ internal static class WindowControlParityChecks
     [DllImport("user32.dll", EntryPoint = "CreateMDIWindowW", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern IntPtr CreateMdiWindow(string className, string title, uint style, int x, int y, int width, int height, IntPtr parent, IntPtr instance, IntPtr parameter);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern IntPtr GetProp(IntPtr window, string name);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern IntPtr RemoveProp(IntPtr window, string name);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] [return: MarshalAs(UnmanagedType.Bool)] private static extern bool SetProp(IntPtr window, string name, IntPtr value);
     [DllImport("user32.dll", EntryPoint = "DefWindowProcW")] private static extern IntPtr DefWindowProc(IntPtr window, uint message, nuint wParam, nint lParam);
     [DllImport("user32.dll", EntryPoint = "DefMDIChildProcW")] private static extern IntPtr DefMdiChildProc(IntPtr window, uint message, nuint wParam, nint lParam);
     [DllImport("user32.dll", EntryPoint = "RegisterClassExW", CharSet = CharSet.Unicode, SetLastError = true)] private static extern ushort RegisterClassEx(ref WindowClass definition);
     [DllImport("user32.dll", EntryPoint = "UnregisterClassW", CharSet = CharSet.Unicode)] [return: MarshalAs(UnmanagedType.Bool)] private static extern bool UnregisterClass(string name, IntPtr instance);
     [DllImport("user32.dll", SetLastError = true)] [return: MarshalAs(UnmanagedType.Bool)] private static extern bool AllowSetForegroundWindow(uint processId);
-    [DllImport("user32.dll", SetLastError = true)] private static extern uint SendInput(uint count, ForegroundInput[] input, int size);
     [DllImport("user32.dll", SetLastError = true)] [return: MarshalAs(UnmanagedType.Bool)] private static extern bool GetMenuBarInfo(IntPtr window, int objectId, int itemId, ref MenuBarInformation information);
-    [DllImport("user32.dll", SetLastError = true)] [return: MarshalAs(UnmanagedType.Bool)] private static extern bool GetMenuItemRect(IntPtr window, IntPtr menu, uint index, out RECT rectangle);
+    [DllImport("user32.dll")] private static extern uint GetMenuState(IntPtr menu, uint index, uint flags);
     [DllImport("user32.dll", EntryPoint = "GetMenuItemID")] private static extern uint GetMenuItemId(IntPtr menu, int index);
     [DllImport("kernel32.dll")] private static extern uint GetCurrentThreadId();
     [DllImport("user32.dll")] [return: MarshalAs(UnmanagedType.Bool)] private static extern bool AttachThreadInput(uint firstThread, uint secondThread, [MarshalAs(UnmanagedType.Bool)] bool attach);

@@ -5,7 +5,6 @@ namespace WinForge.Modules.Extras;
 
 public sealed partial class ContextMenuModule : ITweakModule, IAppCommandModule
 {
-    private const string CustomPrefix = "WinForge.";
     private const string BlockedKey = @"Software\Microsoft\Windows\CurrentVersion\Shell Extensions\Blocked";
 
     private static readonly string[] HandlerRoots =
@@ -16,13 +15,6 @@ public sealed partial class ContextMenuModule : ITweakModule, IAppCommandModule
         @"Software\Classes\Drive\shellex\ContextMenuHandlers",
         @"Software\Classes\Folder\shellex\ContextMenuHandlers",
         @"Software\Classes\AllFilesystemObjects\shellex\ContextMenuHandlers"
-    };
-
-    private static readonly (string Setting, string Root)[] CustomRoots =
-    {
-        ("desktop-items", @"Software\Classes\Directory\Background\shell"),
-        ("folder-items", @"Software\Classes\Directory\shell"),
-        ("file-items", @"Software\Classes\*\shell")
     };
 
     private readonly List<SettingDescriptor> _settings = new();
@@ -61,8 +53,6 @@ public sealed partial class ContextMenuModule : ITweakModule, IAppCommandModule
     {
         _runtime?.Deactivate();
         ApplyPreparedActions([]);
-        foreach (var (_, root) in CustomRoots)
-            RemoveCustomItems(root);
 
         foreach (var (clsid, blocked) in _originalBlocked)
             SetBlocked(clsid, blocked);
@@ -78,9 +68,6 @@ public sealed partial class ContextMenuModule : ITweakModule, IAppCommandModule
 
         var settings = _context!.Settings;
 
-        foreach (var (setting, root) in CustomRoots)
-            ApplyCustomItems(root, settings.GetString(setting));
-
         foreach (var extension in _extensions)
             SetBlocked(extension.Clsid, settings.GetBool(extension.Key, extension.Blocked));
 
@@ -90,97 +77,10 @@ public sealed partial class ContextMenuModule : ITweakModule, IAppCommandModule
         Reg.Broadcast("ShellState");
     }
 
-    private void ApplyCustomItems(string root, string text)
-    {
-        RemoveCustomItems(root);
-
-        var entries = ParseItems(text);
-        if (entries.Count == 0) return;
-
-        for (var i = 0; i < entries.Count; i++)
-        {
-            var (label, command) = entries[i];
-            using var item = Registry.CurrentUser.CreateSubKey($@"{root}\{CustomPrefix}{i}");
-            if (item is null) continue;
-
-            item.SetValue(null, label, RegistryValueKind.String);
-            using var commandKey = item.CreateSubKey("command");
-            commandKey?.SetValue(null, command, RegistryValueKind.String);
-        }
-    }
-
-    private static List<(string Label, string Command)> ParseItems(string text)
-    {
-        var items = new List<(string, string)>();
-
-        foreach (var raw in text.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
-        {
-            var separator = raw.IndexOf('|');
-            if (separator <= 0) continue;
-
-            var label = raw[..separator].Trim();
-            var command = raw[(separator + 1)..].Trim();
-            if (label.Length > 0 && command.Length > 0)
-                items.Add((label, command));
-        }
-
-        return items;
-    }
-
-    private static void RemoveCustomItems(string root)
-    {
-        try
-        {
-            using var shell = Registry.CurrentUser.OpenSubKey(root, writable: true);
-            if (shell is null) return;
-
-            foreach (var name in shell.GetSubKeyNames())
-            {
-                // This module owns only WinForge.<index>; named verbs belong to other features.
-                if (name.StartsWith(CustomPrefix, StringComparison.OrdinalIgnoreCase) &&
-                    name.Length > CustomPrefix.Length &&
-                    name.AsSpan(CustomPrefix.Length).IndexOfAnyExceptInRange('0', '9') < 0)
-                    shell.DeleteSubKeyTree(name, throwOnMissingSubKey: false);
-            }
-        }
-        catch
-        {
-            // A locked shell key must not break the rest of the module.
-        }
-    }
-
     private void BuildSettings()
     {
         _settings.Clear();
         _extensions.Clear();
-
-        _settings.Add(new SettingDescriptor
-        {
-            Key = "desktop-items",
-            Label = "Masaüstü ve klasör arka planı",
-            Kind = SettingKind.Text,
-            Default = "",
-            Section = "Özel öğeler",
-            Description = "Başlık|Komut; Başlık2|Komut2 biçiminde yazın. Örnek: Not Defteri|notepad.exe"
-        });
-        _settings.Add(new SettingDescriptor
-        {
-            Key = "folder-items",
-            Label = "Klasörler",
-            Kind = SettingKind.Text,
-            Default = "",
-            Section = "Özel öğeler",
-            Description = "Klasörlere sağ tıklanınca görünür. Dosya yolu için %1 kullanılabilir."
-        });
-        _settings.Add(new SettingDescriptor
-        {
-            Key = "file-items",
-            Label = "Dosyalar",
-            Kind = SettingKind.Text,
-            Default = "",
-            Section = "Özel öğeler",
-            Description = "Dosyalara sağ tıklanınca görünür. Seçili dosya için %1 kullanılabilir."
-        });
 
         var extensions = new Dictionary<string, Extension>(StringComparer.OrdinalIgnoreCase);
         var blocked = ReadBlocked();

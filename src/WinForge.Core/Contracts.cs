@@ -38,6 +38,9 @@ public interface IHotkeyService
     IDisposable Register(uint modifiers, uint virtualKey, Action callback);
     IDisposable Register(uint modifiers, uint virtualKey, Action callback, string owner) =>
         Register(modifiers, virtualKey, callback);
+    /// <summary>Reserves a chord in WinForge while the Windows shell owns input dispatch.</summary>
+    IDisposable Reserve(uint modifiers, uint virtualKey, string owner) =>
+        Register(modifiers, virtualKey, static () => { }, owner);
 }
 
 public interface ILogger
@@ -198,6 +201,9 @@ public interface ITweakModule
     void Activate();
     void Deactivate();
 
+    /// <summary>Releases process-owned resources while retaining Windows-owned settings.</summary>
+    void Shutdown() => Deactivate();
+
     /// <summary>Settings changed; re-read them and apply live.</summary>
     void Apply();
 }
@@ -221,6 +227,7 @@ public interface IAsyncTweakModule
 {
     Task ActivateAsync();
     Task DeactivateAsync();
+    Task ShutdownAsync() => DeactivateAsync();
     Task ApplyAsync();
 }
 

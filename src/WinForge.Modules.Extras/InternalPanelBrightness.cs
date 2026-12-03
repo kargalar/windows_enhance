@@ -13,8 +13,9 @@ internal static class InternalPanelBrightnessService
     private const string BrightnessMethodsClass = "WmiMonitorBrightnessMethods";
     private const string InternalIdPrefix = "internal:";
 
-    internal static IReadOnlyList<InternalPanelBrightness> Discover()
+    internal static IReadOnlyList<InternalPanelBrightness> Discover(IReadOnlySet<string> activeMonitorInstanceIds)
     {
+        if (activeMonitorInstanceIds.Count == 0) return Array.Empty<InternalPanelBrightness>();
         try
         {
             using var management = new WindowsManagement(NamespacePath);
@@ -24,7 +25,8 @@ internal static class InternalPanelBrightnessService
             foreach (var item in results)
             {
                 var instanceName = item["InstanceName"] as string;
-                if (string.IsNullOrWhiteSpace(instanceName) || item["CurrentBrightness"] is null) continue;
+                if (instanceName is null || !IsActiveMonitorInstance(instanceName, activeMonitorInstanceIds) ||
+                    item["CurrentBrightness"] is null) continue;
                 var current = Convert.ToByte(item["CurrentBrightness"], System.Globalization.CultureInfo.InvariantCulture);
                 var levels = item["Level"] is Array values
                     ? values.Cast<object>().Select(value => Convert.ToByte(value, System.Globalization.CultureInfo.InvariantCulture))
@@ -41,7 +43,26 @@ internal static class InternalPanelBrightnessService
         catch (PlatformNotSupportedException) { return Array.Empty<InternalPanelBrightness>(); }
     }
 
+    internal static bool IsActiveMonitorInstance(string instanceName, IReadOnlySet<string> activeMonitorInstanceIds)
+    {
+        if (activeMonitorInstanceIds.Contains(instanceName)) return true;
+        return activeMonitorInstanceIds.Contains(GetPnpInstanceName(instanceName));
+    }
+
+    internal static bool MatchesMonitorInstance(string instanceName, string monitorId) =>
+        string.Equals(instanceName, monitorId, StringComparison.OrdinalIgnoreCase) ||
+        string.Equals(GetPnpInstanceName(instanceName), monitorId, StringComparison.OrdinalIgnoreCase);
+
+    private static string GetPnpInstanceName(string instanceName)
+    {
+        // The WMI monitor provider appends a numeric instance suffix to the PnP monitor ID.
+        var suffixStart = instanceName.LastIndexOf('_');
+        return suffixStart >= 0 && uint.TryParse(instanceName.AsSpan(suffixStart + 1), out _)
+            ? instanceName[..suffixStart] : instanceName;
+    }
+
     internal static bool IsInternalId(string id) => id.StartsWith(InternalIdPrefix, StringComparison.OrdinalIgnoreCase);
+    internal static string GetInstanceName(string id) => id[InternalIdPrefix.Length..];
 
     internal static byte MapPercentToLevel(int percent, IReadOnlyList<byte> levels)
     {
@@ -61,32 +82,43 @@ internal static class InternalPanelBrightnessService
         return (int)Math.Round((Math.Clamp(level, minimum, maximum) - minimum) * 100d / (maximum - minimum));
     }
 
-    internal static bool SetBrightness(InternalPanelBrightness panel, int percent, out int appliedPercent)
+    internal sealed class Writer : IDisposable
     {
-        appliedPercent = 0;
-        if (!IsInternalId(panel.Id) || panel.Levels.Count == 0) return false;
-        var instanceName = panel.Id[InternalIdPrefix.Length..];
-        try
+        private WindowsManagement? _management;
+        private Dictionary<string, string>? _paths;
+
+        internal bool SetBrightness(InternalPanelBrightness panel, byte brightness)
         {
-            var brightness = MapPercentToLevel(percent, panel.Levels);
-            using var management = new WindowsManagement(NamespacePath);
-            var results = management.Query($"SELECT InstanceName, __PATH FROM {BrightnessMethodsClass} WHERE Active = TRUE",
-                "InstanceName", "__PATH");
-            foreach (var item in results)
+            try
             {
-                if (!string.Equals(item["InstanceName"] as string, instanceName, StringComparison.OrdinalIgnoreCase) ||
-                    item["__PATH"] is not string path) continue;
-                var result = management.Invoke(path, BrightnessMethodsClass, "WmiSetBrightness",
-                    new Dictionary<string, object> { ["Timeout"] = 1u, ["Brightness"] = brightness });
-                if (result != 0) return false;
-                appliedPercent = MapLevelToPercent(brightness, panel.Levels);
-                return true;
+                _management ??= new WindowsManagement(NamespacePath);
+                _paths ??= ReadPaths(_management);
+                if (!_paths.TryGetValue(GetInstanceName(panel.Id), out var path)) return false;
+                return _management.Invoke(path, BrightnessMethodsClass, "WmiSetBrightness",
+                    // Ask Windows to apply the level without a transition delay.
+                    new Dictionary<string, object> { ["Timeout"] = 0u, ["Brightness"] = brightness }) == 0;
             }
+            catch (COMException) { Dispose(); }
+            catch (UnauthorizedAccessException) { Dispose(); }
+            catch (PlatformNotSupportedException) { Dispose(); }
+            return false;
         }
-        catch (COMException) { }
-        catch (UnauthorizedAccessException) { }
-        catch (PlatformNotSupportedException) { }
-        return false;
+
+        private static Dictionary<string, string> ReadPaths(WindowsManagement management)
+        {
+            var paths = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var row in management.Query($"SELECT InstanceName, __PATH FROM {BrightnessMethodsClass} WHERE Active = TRUE",
+                         "InstanceName", "__PATH"))
+                if (row["InstanceName"] is string name && row["__PATH"] is string path) paths[name] = path;
+            return paths;
+        }
+
+        public void Dispose()
+        {
+            _management?.Dispose();
+            _management = null;
+            _paths = null;
+        }
     }
 
     private static string FormatDisplayName(string instanceName) =>

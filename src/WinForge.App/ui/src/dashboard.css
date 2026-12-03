@@ -73,6 +73,8 @@
 .tool-card-footer { position:relative; display:flex; align-items:center; gap:8px; margin-top:20px; padding-top:10px; border-top:1px solid var(--border-soft); pointer-events:none; }
 .tool-card-footer button { pointer-events:auto; }
 .tool-card-footer .toggle { margin-left:auto; }
+.tool-integration-badge { flex:none; padding:3px 8px; border:1px solid var(--border-soft); border-radius:999px; color:var(--muted); background:var(--surface-raised); font-size:11px; font-weight:650; line-height:1.25; }
+.tool-integration-badge.native { color:var(--green); border-color:color-mix(in srgb,var(--green) 25%,var(--border-soft)); background:color-mix(in srgb,var(--green) 8%,var(--surface)); }
 .tool-favorite { display:grid; place-items:center; width:36px; height:36px; padding:0; border:0; border-radius:7px; color:var(--muted); background:transparent; cursor:pointer; }
 .tool-favorite svg { width:19px; height:19px; }
 .tool-favorite:hover { color:var(--accent); background:var(--surface-hover); }

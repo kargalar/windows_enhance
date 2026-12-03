@@ -45,6 +45,17 @@ internal static class DashboardBridgeChecks
                 "Dashboard resync returns a versioned full catalog with a correlated request ID");
             check(full.GetProperty("payload").GetProperty("appearance").GetProperty("language").GetString() == Appearance.Language,
                 "Native appearance snapshots include the persisted interface language");
+            var integration = full.GetProperty("payload").GetProperty("modules").EnumerateArray()
+                .ToDictionary(item => item.GetProperty("id").GetString()!, item => item.GetProperty("windowsIntegration").GetString());
+            check(integration["default-apps"] == "native" && integration["window-control"] == "half" && integration[panelProbe.Id] is null,
+                "Catalog exposes Windows-owned, mixed, and unclassified module integration without activating modules");
+            string[] windowsCards = ["mouse-settings", "windows-shell-shortcuts", "windows-clipboard-history", "windows-taskbar-settings",
+                "windows-start-settings", "windows-context-menu-commands", "windows-snap-settings"];
+            check(windowsCards.All(id => integration.TryGetValue(id, out var status) && status == "native") && integration["mouse"] == "half",
+                "All Windows-owned cards have Native badges while custom mouse highlights remain Half");
+            check(Script("document.querySelector('.tool-integration-badge.native')?.firstChild?.textContent") == "\"Native\"" &&
+                  Script("document.querySelector('.tool-integration-badge.half')?.firstChild?.textContent") == "\"Half\"",
+                "The real WebView renders both integration badges from the native catalog");
             var fullBytes = Bytes(full);
             check(panelProbe.Reads == 0 && full.GetProperty("payload").GetProperty("modules").EnumerateArray()
                 .All(item => item.GetProperty("panel").ValueKind == JsonValueKind.Null && !item.GetProperty("panelLoaded").GetBoolean()),

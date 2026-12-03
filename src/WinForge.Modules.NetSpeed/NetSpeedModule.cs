@@ -73,7 +73,7 @@ public sealed class NetSpeedModule : ITweakModule
             Kind = SettingKind.Choice,
             Options = new[] { "Otomatik", "MB/s", "Mbit/s" },
             Default = "Otomatik",
-            Description = "Otomatik, hıza göre B/s, KB/s ve MB/s arasında geçiş yapar."
+            Description = "Otomatik, hıza göre B/s, KB/s, MB/s ve GB/s arasında geçiş yapar."
         },
         new SettingDescriptor
         {
@@ -90,12 +90,21 @@ public sealed class NetSpeedModule : ITweakModule
 
     public void Activate()
     {
-        _window = new NetSpeedWindow((_context as IFeatureUiContext)?.FeatureUi);
-        Apply();
-        _window.Start();
+        if (_window is not null) return;
+        _window = new NetSpeedWindow(_context!.Log);
+        try
+        {
+            Apply();
+            _window.Start();
+        }
+        catch
+        {
+            Deactivate();
+            throw;
+        }
 
         IsActive = true;
-        _context?.Log.Info("İnternet hızı göstergesi açıldı.");
+        _context.Log.Info("İnternet hızı göstergesi açıldı.");
     }
 
     public void Deactivate()

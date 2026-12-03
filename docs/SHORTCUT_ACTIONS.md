@@ -6,9 +6,13 @@ Verimlilik kategorisinde sekiz ayrı modül bulunur: **Monitör Düzeni Kısayol
 
 **Verimlilik → Sistem Kısayolları** bölümünde **Bilgisayarı kapat** veya **Bilgisayarı yeniden başlat** işlemini seçin. Hazır iki kart kapalı başlar; örnek kısayolları `Ctrl+Alt+End` ve `Ctrl+Alt+Home` yerine istediğiniz klavye/fare kombinasyonlarını atayabilirsiniz. Modülü ve ilgili kartı açınca, kısayol tuşları bırakıldığında işlem doğrudan başlar. Windows'un `shutdown.exe` komutu sıfır bekleme süresiyle kullanılır; uygulamalar zorla kapatılmaz ve kaydedilmemiş çalışmalar kapanışı engelleyebilir. Testler gerçek kapatma/yeniden başlatma başlatıcısı yerine kayıt tutan bir başlatıcı kullanır.
 
+Sistem Kısayolları modülü açıkken **Ctrl+Esc** Görev Yöneticisi’ni, **Alt+Esc** Komut İstemi’ni açar. Hazır kartlar mevcut ayarlara bir kez eklenir. Aynı modülde ilgili tuş zaten etkin bir karta atanmışsa yeni kart kapalı eklenir.
+
 Modülü açın, kartı düzenleyin ve **Etkin** kutusunu işaretleyin. Değişiklikler yazmayı bıraktıktan yaklaşık 450 ms sonra otomatik kaydedilir; kayıtlı kombinasyonlar ve anahtarlar hemen uygulanır. Yeni kartlar kapalı başlar. **Mouse XButton1 · sesi 5 azalt** hazır kartı etkindir; mevcut kayıtlara bir kez eklenir ve daha sonra kapatılsa/silinse tekrar eklenmez. Her modüle 64 kart eklenebilir. Kısayolu yazabilir veya **Tuş / fare ata** ile kaydedebilirsiniz. Kayıt düğmesinden sonra fare kombinasyonunu kısayol alanının üzerinde kullanın; Esc iptal eder. Giriş sırasında bu modüllerin kısayolları geçici olarak bırakılır; 30 saniye sonra otomatik geri açılır.
 
 Klavye örnekleri: `Ctrl+Space`, `Ctrl+N`, `Ctrl+Shift+N`, `Alt+W`, `Ctrl+P`. Fare tetikleyicileri: `MouseLeft`, `MouseRight`, `MouseMiddle`, `MouseX1`, `MouseX2`, `WheelUp`, `WheelDown`. Yan tuşlar tek başına da kullanılabilir (`MouseX1` / `MouseXButton1`, `MouseX2` / `MouseXButton2`). Diğer fare tetikleyicilerine en az bir Ctrl, Alt, Shift veya Win eklenmelidir; örneğin `Alt+WheelUp` veya `Ctrl+Alt+MouseLeft`. Değiştiriciler tam eşleşir. Aynı kısayolun iki etkin kartta kullanılması reddedilir; Windows'un bildirdiği klavye çakışmalarında önceki ayarlar korunur. Fare kısayolları eşleşen tıklamanın hem basma hem bırakma olayını tüketir.
+
+Ortak fare kancası, tam ekran davranışını Windows’un odak, pencere boyutu ve ekran değişikliği bildirimleriyle günceller. Bildirim gelmediğinde durum iki saniyede bir yeniden denetlenir. Tam ekrana geçiş sırasında yarım kalan bir fare basışı, bırakma olayını aynı kısayola iletir.
 
 Medya modülü oynat/duraklat, durdur, önceki/sonraki parça, sessiz ve ses düzeyi eylemlerini sunar. Ses artır/azalt her tetiklemede 2 puan değişir; **Sesi 5 azalt** eylemi 5 puan azaltır ve varsayılanı **MouseX1**’dir; tekerleği kullanırken Alt'ı bırakmak gerekmez. Oynatma komutlarını Windows'un medya tuşları yönlendirir.
 
@@ -27,6 +31,7 @@ Doğrulama: `dotnet run --project tests/WinForge.ShortcutActionTests -c Release 
 **Tuş Kombinasyonu Çevirici** kartında kaynak ve hedef kombinasyonu ayrı ayrı atayın. Örnek kart `Ctrl+D → Alt+W` şeklindedir ve başlangıçta kapalıdır. Etkinleştirildiğinde kaynak kombinasyon uygulamaya iletilmez; hedef kombinasyon gönderilir. Değiştiriciler serbest bırakılıp geri yüklenir; gönderilen tuşlar tekrar dönüştürülmez. Tuş atama sırasında dönüşüm durur. Windows tarafından ayrılmış kombinasyonlar reddedilir.
 
 **Otomasyon · Kısayol Komutları** kartındaki **Yalnızca bu uygulama odaktayken** alanı isteğe bağlıdır: `oyun.exe` veya tam exe yolu girilebilir. Boşsa genel kısayol davranışı sürer. Başka uygulamalarda bu kısayol normal şekilde iletilir; odak başka exe’ye geçtiğinde çalışan otomasyon iptal edilir ve geri dönünce kendiliğinden başlamaz.
+Uygulamaya özel kurallar tek bir Windows klavye kancasını paylaşır. Kanca ayrı bir ileti döngüsünde çalışır ve kuralın eylemini arayüz iş parçacığına iletir. Tüketilen bir tuşun bırakılması, kural o sırada kaldırılmış olsa da basışıyla eşleştirilir.
 
 Ses, parlaklık, kilit tuşu, bildirim ve açılır araç panelleri her açılışta farenin bulunduğu ekranın çalışma alanına yerleşir. Ekran ölçeği ve negatif ekran koordinatları hesaba katılır. Parlaklık göstergesinin konumu ayarlanan ekranı değiştirmez.
 

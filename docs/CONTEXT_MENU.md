@@ -42,7 +42,9 @@ Güç modu alt menüsü gruba taşınmadan önce özgün konumunda doldurulur; b
 
 **Klasör simgesini değiştir** eylemi varsayılan olarak klasörlerin sağ tık menüsünde açıktır. Seçildiğinde Windows'un simge seçme penceresi doğrudan açılır; seçilen simge klasöre uygulanır. İptal işlemi klasörü değiştirmez. Eylem diğer hazır eylemler gibi düzenleyiciden kapatılabilir veya gruba taşınabilir. Windows 11'de klasik menüye **Daha fazla seçenek göster** ile ulaşılır.
 
-Tür filtresindeki **Hazır eylemler** altında **Masaüstü kısayolu oluştur** ve **Dosyayı / kısayolu gizle veya göster** bulunur. Başlangıçta kapalıdır. Dosya veya klasör anahtarını açarak etkinleştirin; adını ve simgesini diğer öğeler gibi düzenleyin, gruba grup formundan ekleyin. Dosya veya klasör seçiminde çalışırlar. Kısayol oluşturma mevcut masaüstü dosyalarını ezmez; aynı ad için numara ekler. Gizle/göster yalnızca seçilen öğenin Hidden özniteliğini değiştirir. Gizlenmiş öğeyi yeniden seçmek için Gezgin’in gizli öğeleri göster ayarı açık olmalıdır.
+**Kısayolu masaüstüne gönder** eylemi dosyaların, klasörlerin, kısayolların ve uygulamaların klasik sağ tık menüsünde varsayılan olarak açıktır. Seçili öğenin kısayolunu masaüstüne ekler. Aynı ad kullanılıyorsa yeni kısayolun adına numara ekler. Hazır eylemler filtresinden görünürlüğünü, adını, simgesini ve grubunu düzenleyebilirsiniz.
+
+**Dosyayı / kısayolu gizle veya göster** eylemi başlangıçta kapalıdır. Hazır eylemler filtresinden istediğiniz konum için açabilirsiniz. Eylem yalnızca seçilen öğenin Hidden özniteliğini değiştirir. Gizlenmiş öğeyi yeniden seçmek için Gezgin’in gizli öğeleri göster ayarı açık olmalıdır.
 
 Girdi göndermeden yerel yakalama ve eylem kontrolleri:
 

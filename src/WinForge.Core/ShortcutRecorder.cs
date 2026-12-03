@@ -1,71 +1,138 @@
 using System.Runtime.InteropServices;
 using System.Windows.Input;
+using System.Windows.Threading;
 
 namespace WinForge.Core;
 
 /// <summary>Records physical input before Explorer or Windows can execute it.</summary>
 public sealed class ShortcutRecorder : IDisposable
 {
-    private readonly Native.LowLevelKeyboardProc _keyboardCallback;
-    private readonly Native.LowLevelMouseProc _mouseCallback;
+    private static readonly uint[] ModifierKeys = [0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0x5B, 0x5C];
     private readonly Action<string> _recorded;
-    private readonly HashSet<uint> _down = [];
-    private IntPtr _keyboard, _mouse;
+    private readonly HashSet<uint> _modifiers = [];
+    private readonly HashSet<uint> _consumedKeys = [];
+    private readonly object _stateGate = new();
+    private readonly Dispatcher _dispatcher = Dispatcher.CurrentDispatcher;
+    private KeyboardHookThread? _keyboard;
+    private IDisposable? _mouse;
     private bool _completed;
-    public ShortcutRecorder(Action<string> recorded) : this(recorded, true) { }
-    internal ShortcutRecorder(Action<string> recorded, bool installHooks)
+    private volatile bool _disposed;
+
+    public ShortcutRecorder(Action<string> recorded, bool allowMouse = true, bool allowWheel = true)
+        : this(recorded, allowMouse, allowWheel, installHooks: true) { }
+
+    internal ShortcutRecorder(Action<string> recorded, bool allowMouse, bool allowWheel, bool installHooks)
     {
         _recorded = recorded;
-        if (installHooks) foreach (var key in new uint[] { 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0x5B, 0x5C })
-            if ((Native.GetAsyncKeyState((int)key) & 0x8000) != 0) _down.Add(key);
-        _keyboardCallback = Keyboard;
-        _mouseCallback = Mouse;
         if (!installHooks) return;
-        _keyboard = Native.SetWindowsHookExKeyboard(Native.WH_KEYBOARD_LL, _keyboardCallback, Native.GetModuleHandle(null), 0);
-        _mouse = Native.SetWindowsHookEx(Native.WH_MOUSE_LL, _mouseCallback, Native.GetModuleHandle(null), 0);
-        if (_keyboard == IntPtr.Zero || _mouse == IntPtr.Zero) { Dispose(); throw new InvalidOperationException("Kısayol yakalama başlatılamadı."); }
+        foreach (var key in ModifierKeys)
+            if ((Native.GetAsyncKeyState((int)key) & 0x8000) != 0) _modifiers.Add(key);
+        try
+        {
+            _keyboard = new KeyboardHookThread(Keyboard);
+            int[] messages = (allowMouse, allowWheel) switch
+            {
+                (true, true) => [Native.WM_XBUTTONDOWN, Native.WM_MOUSEWHEEL],
+                (true, false) => [Native.WM_XBUTTONDOWN],
+                (false, true) => [Native.WM_MOUSEWHEEL],
+                _ => []
+            };
+            if (messages.Length != 0) _mouse = MouseInputHook.Subscribe(Mouse, allowFullscreen: true, messages);
+        }
+        catch { Dispose(); throw; }
     }
+
     private IntPtr Keyboard(int code, IntPtr message, IntPtr data)
     {
-        if (code < 0) return Native.CallNextHookEx(_keyboard, code, message, data);
-        var key = Marshal.PtrToStructure<KBDLLHOOKSTRUCT>(data).vkCode;
-        var down = message.ToInt64() is Native.WM_KEYDOWN or Native.WM_SYSKEYDOWN;
-        if (down) _down.Add(key); else _down.Remove(key);
-        if (down && key is not (0x10 or 0x11 or 0x12 or 0xA0 or 0xA1 or 0xA2 or 0xA3 or 0xA4 or 0xA5 or 0x5B or 0x5C))
-            Complete(key == 0x1B ? "" : KeyInterop.KeyFromVirtualKey((int)key).ToString());
-        return new IntPtr(1);
+        if (code == 0 && ProcessKey(message.ToInt32(), Marshal.PtrToStructure<KBDLLHOOKSTRUCT>(data))) return new IntPtr(1);
+        return Native.CallNextHookEx(IntPtr.Zero, code, message, data);
     }
-    private IntPtr Mouse(int code, IntPtr message, IntPtr data)
+
+    internal bool ProcessKey(int message, KBDLLHOOKSTRUCT input)
     {
-        if (code < 0) return Native.CallNextHookEx(_mouse, code, message, data);
-        var info = Marshal.PtrToStructure<MSLLHOOKSTRUCT>(data);
-        var key = message.ToInt32() switch
+        if (!HotkeyService.CanTriggerShortcut(input)) return false;
+        var key = input.vkCode;
+        var isModifier = key is 0x10 or 0x11 or 0x12 or (>= 0xA0 and <= 0xA5) or 0x5B or 0x5C;
+        lock (_stateGate)
         {
-            0x20B => ((info.mouseData >> 16) & 0xffff) == 1 ? "MouseX1" : "MouseX2",
-            0x20A => (short)(info.mouseData >> 16) > 0 ? "WheelUp" : "WheelDown", _ => null
-        };
-        var consume = key is not null && !_completed;
-        if (key is not null) Complete(key);
-        // Keep movement and cancellation controls usable after the first chord.
-        return consume ? new IntPtr(1) :
-            message.ToInt32() is 0x20B or 0x20C or 0x20A ? new IntPtr(1) : Native.CallNextHookEx(_mouse, code, message, data);
+            if (message is Native.WM_KEYUP or Native.WM_SYSKEYUP)
+            {
+                if (isModifier) _modifiers.Remove(key);
+                var consumed = _consumedKeys.Remove(key);
+                if (_disposed && _consumedKeys.Count == 0) StopKeyboard();
+                return consumed;
+            }
+            if (message is not (Native.WM_KEYDOWN or Native.WM_SYSKEYDOWN)) return false;
+            if (_consumedKeys.Contains(key)) return true;
+            if (_disposed || _completed) return false;
+            if (isModifier)
+            {
+                // A modifier already down when recording began belongs to the previous input target.
+                if (!_modifiers.Add(key)) return false;
+                _consumedKeys.Add(key);
+                return true;
+            }
+            var name = KeyInterop.KeyFromVirtualKey((int)key);
+            if (name is Key.None or Key.System or Key.ImeProcessed or Key.DeadCharProcessed) return false;
+            _consumedKeys.Add(key);
+            Complete(name.ToString());
+            return true;
+        }
     }
+
+    internal bool Mouse(int kind, MSLLHOOKSTRUCT info)
+    {
+        if (_disposed || (info.flags & 1) != 0) return false;
+        var data = (short)(info.mouseData >> 16);
+        var key = kind switch
+        {
+            Native.WM_XBUTTONDOWN when data == 1 => "MouseX1",
+            Native.WM_XBUTTONDOWN when data == 2 => "MouseX2",
+            Native.WM_MOUSEWHEEL when data > 0 => "WheelUp",
+            Native.WM_MOUSEWHEEL when data < 0 => "WheelDown",
+            _ => null
+        };
+        if (key is null) return false;
+        lock (_stateGate)
+        {
+            if (_disposed || _completed) return false;
+            Complete(key);
+            return true;
+        }
+    }
+
     private void Complete(string key)
     {
-        if (_completed) return;
         _completed = true;
-        if (key.Length == 0) { _recorded(""); return; }
         var parts = new List<string>();
-        if (_down.Overlaps([0x11u, 0xA2u, 0xA3u])) parts.Add("Ctrl");
-        if (_down.Overlaps([0x12u, 0xA4u, 0xA5u])) parts.Add("Alt");
-        if (_down.Overlaps([0x10u, 0xA0u, 0xA1u])) parts.Add("Shift");
-        if (_down.Overlaps([0x5Bu, 0x5Cu])) parts.Add("Win");
-        parts.Add(key); _recorded(string.Join("+", parts));
+        if (_modifiers.Overlaps([0x11u, 0xA2u, 0xA3u])) parts.Add("Ctrl");
+        if (_modifiers.Overlaps([0x12u, 0xA4u, 0xA5u])) parts.Add("Alt");
+        if (_modifiers.Overlaps([0x10u, 0xA0u, 0xA1u])) parts.Add("Shift");
+        if (_modifiers.Overlaps([0x5Bu, 0x5Cu])) parts.Add("Win");
+        var cancel = key == "Escape" && parts.Count == 0;
+        parts.Add(key);
+        var chord = cancel ? "" : string.Join("+", parts);
+        _dispatcher.BeginInvoke(DispatcherPriority.Input, new Action(() => { if (!_disposed) _recorded(chord); }));
     }
+
     public void Dispose()
     {
-        if (_keyboard != IntPtr.Zero) Native.UnhookWindowsHookEx(_keyboard);
-        if (_mouse != IntPtr.Zero) Native.UnhookWindowsHookEx(_mouse);
-        _keyboard = _mouse = IntPtr.Zero;
+        lock (_stateGate)
+        {
+            if (_disposed) return;
+            _disposed = true;
+            if (_keyboard is null || _consumedKeys.Count == 0) StopKeyboard();
+            else _ = StopKeyboardAfterReleaseTimeout();
+        }
+        Interlocked.Exchange(ref _mouse, null)?.Dispose();
+    }
+
+    private void StopKeyboard() => Interlocked.Exchange(ref _keyboard, null)?.Dispose();
+
+    private async Task StopKeyboardAfterReleaseTimeout()
+    {
+        // Give consumed presses time to release after the editor has closed.
+        await Task.Delay(TimeSpan.FromSeconds(2)).ConfigureAwait(false);
+        StopKeyboard();
     }
 }

@@ -40,37 +40,41 @@ internal static class ForegroundApplication
 // Unlike RegisterHotKey, this leaves the original keystroke untouched outside the target app.
 internal sealed class ForegroundShortcutBinding : IDisposable
 {
+    private static readonly object Gate = new();
+    private static readonly Dictionary<uint, ForegroundShortcutBinding[]> Routes = [];
+    private static readonly HashSet<uint> Held = [];
+    private static KeyboardHookThread? _hook;
     private readonly AutomationShortcut _shortcut;
     private readonly string _process;
     private readonly Action _action;
-    private readonly Native.LowLevelKeyboardProc _callback;
     private readonly Dispatcher _dispatcher = Dispatcher.CurrentDispatcher;
-    private IntPtr _hook;
-    private bool _held;
+    private volatile bool _disposed;
+
     internal ForegroundShortcutBinding(AutomationShortcut shortcut, string process, Action action)
     {
-        _shortcut = shortcut; _process = process; _action = action; _callback = Handle;
-        _hook = Native.SetWindowsHookExKeyboard(Native.WH_KEYBOARD_LL, _callback, Native.GetModuleHandle(null), 0);
-        if (_hook == IntPtr.Zero) throw new InvalidOperationException("Uygulamaya özel kısayol başlatılamadı.");
+        _shortcut = shortcut;
+        _process = process;
+        _action = action;
+        var key = (uint)shortcut.Key;
+        lock (Gate)
+        {
+            _hook ??= new KeyboardHookThread(Handle);
+            Routes[key] = [this, .. Routes.GetValueOrDefault(key, [])];
+        }
     }
-    private IntPtr Handle(int code, IntPtr message, IntPtr pointer)
+
+    private static IntPtr Handle(int code, IntPtr message, IntPtr pointer)
     {
-        if (code >= 0)
+        if (code == 0)
         {
             var info = Marshal.PtrToStructure<KBDLLHOOKSTRUCT>(pointer);
-            if (info.vkCode == _shortcut.Key)
+            if (ProcessInput(message.ToInt32(), info, out var maskMenu))
             {
-                var modifiers = Modifiers();
-                var wasHeld = _held;
-                if (ProcessInput(message.ToInt32(), info, modifiers, ForegroundApplication.IsFocused(_process)))
-                {
-                    if (!wasHeld && _held && (modifiers & (HotkeyModifiers.Alt | HotkeyModifiers.Win)) != 0)
-                        MaskMenuActivation();
-                    return new(1);
-                }
+                if (maskMenu) MaskMenuActivation();
+                return new(1);
             }
         }
-        return Native.CallNextHookEx(_hook, code, message, pointer);
+        return Native.CallNextHookEx(IntPtr.Zero, code, message, pointer);
     }
 
     private static void MaskMenuActivation()
@@ -82,18 +86,70 @@ internal sealed class ForegroundShortcutBinding : IDisposable
         ];
         SendInput((uint)inputs.Length, inputs, Marshal.SizeOf<INPUT>());
     }
-    internal bool ProcessInput(int message, KBDLLHOOKSTRUCT info, uint modifiers, bool focused)
+    internal static bool ProcessInput(int message, KBDLLHOOKSTRUCT info, out bool maskMenu, uint? modifiers = null, bool? focused = null)
     {
-        if (_hook == IntPtr.Zero || (info.flags & 0x10) != 0 || info.vkCode != _shortcut.Key) return false;
-        if (message is Native.WM_KEYUP or Native.WM_SYSKEYUP && _held) { _held = false; return true; }
-        if (message is not (Native.WM_KEYDOWN or Native.WM_SYSKEYDOWN)) return false;
-        if (_held) return true;
-        if (HotkeyService.IsCapturing || modifiers != _shortcut.Modifiers || !focused) return false;
-        _held = true;
-        _dispatcher.BeginInvoke(new Action(() => { if (_hook != IntPtr.Zero && ForegroundApplication.IsFocused(_process)) _action(); }));
-        return true;
+        maskMenu = false;
+        if (!HotkeyService.CanTriggerShortcut(info)) return false;
+        var up = message is Native.WM_KEYUP or Native.WM_SYSKEYUP;
+        if (!up && message is not (Native.WM_KEYDOWN or Native.WM_SYSKEYDOWN)) return false;
+        ForegroundShortcutBinding[] candidates;
+        lock (Gate)
+        {
+            if (Held.Contains(info.vkCode))
+            {
+                if (up)
+                {
+                    Held.Remove(info.vkCode);
+                    ReleaseHookIfIdle();
+                }
+                return true;
+            }
+            if (up || HotkeyService.IsCapturing || !Routes.TryGetValue(info.vkCode, out candidates!)) return false;
+        }
+
+        var currentModifiers = modifiers ?? Modifiers();
+        foreach (var binding in candidates)
+        {
+            if (binding._disposed || binding._shortcut.Modifiers != currentModifiers ||
+                !(focused ?? ForegroundApplication.IsFocused(binding._process))) continue;
+            lock (Gate)
+            {
+                if (binding._disposed || HotkeyService.IsCapturing) continue;
+                Held.Add(info.vkCode);
+            }
+            binding.Queue();
+            maskMenu = (currentModifiers & (HotkeyModifiers.Alt | HotkeyModifiers.Win)) != 0;
+            return true;
+        }
+        return false;
     }
+
+    private void Queue() => _dispatcher.BeginInvoke(new Action(() =>
+    {
+        if (!_disposed && !HotkeyService.IsCapturing && ForegroundApplication.IsFocused(_process)) _action();
+    }));
+
     private static uint Modifiers() => (Down(0x11) ? 2u : 0) | (Down(0x12) ? 1u : 0) | (Down(0x10) ? 4u : 0) | (Down(0x5B) || Down(0x5C) ? 8u : 0);
     private static bool Down(int key) => (Native.GetAsyncKeyState(key) & 0x8000) != 0;
-    public void Dispose() { if (_hook != IntPtr.Zero) Native.UnhookWindowsHookEx(_hook); _hook = IntPtr.Zero; }
+
+    private static void ReleaseHookIfIdle()
+    {
+        if (Routes.Count != 0 || Held.Count != 0) return;
+        _hook?.Dispose();
+        _hook = null;
+    }
+
+    public void Dispose()
+    {
+        lock (Gate)
+        {
+            if (_disposed) return;
+            _disposed = true;
+            var key = (uint)_shortcut.Key;
+            var remaining = Routes[key].Where(binding => binding != this).ToArray();
+            if (remaining.Length == 0) Routes.Remove(key);
+            else Routes[key] = remaining;
+            ReleaseHookIfIdle();
+        }
+    }
 }

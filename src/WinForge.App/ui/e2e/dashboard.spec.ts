@@ -7,7 +7,7 @@ function setting(key: string, label: string, kind: Setting['kind'], value: unkno
 }
 const state: AppState = {
   modules: [
-    { id: 'taskbar', name: 'Görev Çubuğu', category: 'Taskbar', description: 'Başlat ve sistem simgeleri, dock animasyonu, tasarım, saat ve fare kısayollarını yönetin.', isActive: true,
+    { id: 'taskbar', name: 'Görev Çubuğu', category: 'Taskbar', description: 'Başlat ve sistem simgeleri, dock animasyonu, tasarım, saat ve fare kısayollarını yönetin.', isActive: true, windowsIntegration: 'half',
       settings: [
         setting('behavior-enabled', 'Fare ve Windows görev çubuğu ayarları', 'toggle', true, 'Bileşenler', { description: 'Görev çubuğunun fare etkileşimlerini ve temel davranışlarını yapılandırın.' }),
         setting('design-enabled', 'Tasarım ve dock animasyonu', 'toggle', true, 'Bileşenler', { description: 'Görev çubuğu stili, simge animasyonları ve görsel efektleri özelleştirin.' }),
@@ -23,7 +23,7 @@ const state: AppState = {
     { id: 'window-shortcuts', name: 'Pencere Kısayolları', category: 'Verimlilik', description: 'Pencereler için kısayollar atayın.', isActive: false, settings: [], panelAvailable: true, panelLoaded: true,
       panel: { kind: 'shortcut-actions', capturing: false, actions: [{ id: 'center', name: 'Ortala' }], pendingDisplay: false,
         rules: [{ id: 'center', name: 'Pencereyi ortala', enabled: true, shortcut: 'Ctrl+Alt+C', action: 'center', value: '', arguments: '', hasSecret: false }] } },
-    { id: 'default-apps', name: 'Varsayılan Programlar', category: 'Sistem', description: 'Dosya türleri için varsayılan uygulamaları yönetin.', isActive: false, settings: [], panelAvailable: true, panelLoaded: true,
+    { id: 'default-apps', name: 'Varsayılan Programlar', category: 'Sistem', description: 'Dosya türleri için varsayılan uygulamaları yönetin.', isActive: false, windowsIntegration: 'native', settings: [], panelAvailable: true, panelLoaded: true,
       panel: { kind: 'default-apps', state: { status: '', query: '', count: 1, rows: [{ extension: '.txt', program: 'Not Defteri', executable: 'notepad.exe' }] } } },
   ],
   categories: ['Taskbar', 'Verimlilik', 'Sistem'], activeCount: 1, totalCount: 4, version: '1.0.0', persistence: { pending: false },
@@ -66,6 +66,19 @@ async function accessible(page: Page) {
   const result = await new AxeBuilder({ page }).withTags(['wcag2a', 'wcag2aa', 'wcag21aa']).analyze();
   expect(result.violations.map(v => ({ id: v.id, nodes: v.nodes.map(n => ({ target: n.target, summary: n.failureSummary })) }))).toEqual([]);
 }
+
+test('dashboard cards show integration independently of their enabled state', async ({ page }) => {
+  await connect(page);
+  const taskbar = page.locator('.tool-card').filter({ has: page.getByRole('heading', { name: 'Görev Çubuğu', exact: true }) });
+  const defaults = page.locator('.tool-card').filter({ has: page.getByRole('heading', { name: 'Varsayılan Programlar', exact: true }) });
+  await expect(taskbar.locator('.tool-integration-badge.half')).toContainText('Half');
+  await expect(defaults.locator('.tool-integration-badge.native')).toContainText('Native');
+  await expect(defaults.locator('.tool-card-open')).toHaveAccessibleDescription('Modülün tüm işlevleri Windows tarafından yürütülür.');
+  await expect(page.locator('.tool-integration-badge')).toHaveCount(2);
+  await taskbar.getByRole('switch').click();
+  await expect(taskbar).toHaveClass(/is-disabled/);
+  await expect(taskbar.locator('.tool-integration-badge.half')).toBeVisible();
+});
 
 test('production page supports navigation, settings search, durable edits and focus restoration', async ({ page }) => {
   const errors: string[] = []; page.on('pageerror', error => errors.push(error.message));

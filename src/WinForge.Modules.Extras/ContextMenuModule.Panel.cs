@@ -15,12 +15,16 @@ public sealed partial class ContextMenuModule : IModulePanel
         _entries = ContextMenuCatalog.Read();
         _rules = JsonSerializer.Deserialize<List<ContextMenuRule>>(_context!.Settings.GetString("menu-rules", "[]"), ContextMenuCatalog.Json) ?? [];
         ContextMenuCatalog.ValidateRules(_rules); _runtime = new(_context.Log);
+        var ruleCount = _rules.Count;
         if (!_rules.Any(rule => rule.Id == "prepared:folder-icon"))
-        {
             _rules.Add(new("prepared:folder-icon", Contexts: ContextMenuCatalog.Contexts.ToDictionary(scope => scope, scope => scope == "folder")));
+        if (!_rules.Any(rule => rule.Id == ContextMenuCatalog.DesktopShortcutId))
+            _rules.Add(DefaultDesktopShortcutRule());
+        if (_rules.Count != ruleCount)
             _context.Settings.Set("menu-rules", JsonSerializer.Serialize(_rules, ContextMenuCatalog.Json));
-        }
     }
+    private static ContextMenuRule DefaultDesktopShortcutRule() => new(ContextMenuCatalog.DesktopShortcutId,
+        Contexts: ContextMenuCatalog.Contexts.ToDictionary(scope => scope, scope => scope is "file" or "folder" or "shortcut" or "application"));
     private string? Preview(string icon)
     {
         if (!_previews.TryGetValue(icon, out var result)) _previews[icon] = result = ContextMenuCatalog.IconPreview(icon);
@@ -152,7 +156,9 @@ public sealed partial class ContextMenuModule : IModulePanel
             }
         }
         else if (action == "save") next = payload.GetProperty("rule").Deserialize<ContextMenuRule>(ContextMenuCatalog.Json) ?? throw new FormatException("Menü ayarı eksik.");
-        else if (action == "reset") next = new(id, Visible: !id.StartsWith("prepared:"));
+        else if (action == "reset") next = id == ContextMenuCatalog.DesktopShortcutId
+            ? DefaultDesktopShortcutRule()
+            : new(id, Visible: !id.StartsWith("prepared:"));
         else throw new FormatException("Bilinmeyen menü işlemi.");
         if (next.Id != id) throw new FormatException("Menü öğesi kimliği eşleşmiyor.");
         ContextMenuCatalog.ValidateRules([next]); if (next.Icon.Length > 0) _ = ContextMenuCatalog.ExportIcon(next.Icon);

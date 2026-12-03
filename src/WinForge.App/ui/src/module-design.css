@@ -84,7 +84,20 @@
 .specialized-preview .preview-stage { display:grid; place-items:center; min-height:100px; padding:12px; border:1px solid var(--border-soft); border-radius:8px; background:var(--surface-raised); }
 .zone-preview { display:grid; width:min(100%,460px); height:140px; }
 .zone-preview>div { display:grid; place-items:center; min-height:15px; border:2px solid; border-radius:5px; color:var(--text); background:color-mix(in srgb,var(--accent) 8%,var(--surface)); font-size:18px; }
-.network-preview { display:flex; gap:16px; font-variant-numeric:tabular-nums; }.network-preview.stacked { flex-direction:column; gap:6px; }
+.network-preview {
+  display:flex; align-items:center; gap:6px; padding:3px 8px; min-height:27px;
+  border:1px solid light-dark(#47556948,#bec9d848); border-radius:8px;
+  background:light-dark(#f4f6f8,#20252e); color:light-dark(#172334,#f3f6fc);
+  font-family:"Segoe UI Variable Text","Segoe UI",sans-serif; font-variant-numeric:tabular-nums; white-space:nowrap;
+}
+.network-preview-rate { display:grid; grid-template-columns:max(12px,1em) 3.6em max(25px,2.5em); align-items:center; min-height:max(16px,1.3em); }
+.network-preview-rate strong { text-align:right; font-weight:600; }
+.network-preview-rate small { padding-left:4px; color:light-dark(#475569,#bec9d8); font-size:max(8px,.84em); }
+.network-preview-rate svg { color:light-dark(#00628f,#78d6ff); transform:rotate(90deg); }
+.network-preview-upload svg { color:light-dark(#6540a1,#d3b9ff); transform:rotate(-90deg); }
+.network-preview-divider { width:1px; height:max(12px,1em); background:light-dark(#47556948,#bec9d848); }
+.network-preview.stacked { flex-direction:column; align-items:stretch; gap:0; padding-block:2px; }
+.network-preview.stacked .network-preview-divider { width:auto; height:1px; }
 .pinned-preview { display:flex; align-items:center; gap:13px; width:min(100%,340px); min-height:85px; padding:16px; border-radius:7px; background:var(--surface); font-size:13px; }
 .mouse-preview { position:relative; display:flex; align-items:center; justify-content:center; gap:26px; height:100px; font-size:12px; }
 .pointer-ring { border:3px solid var(--accent); border-radius:50%; background:color-mix(in srgb,var(--accent) 10%,transparent); }.pointer-arrow { position:absolute; left:20px; font-size:38px; color:var(--text); }

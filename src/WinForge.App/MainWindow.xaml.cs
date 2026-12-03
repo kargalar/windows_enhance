@@ -16,6 +16,7 @@ public partial class MainWindow : Window
     private readonly Task<CoreWebView2Environment> _webViewEnvironment;
     private bool _backgroundNoticeShown;
     private IDisposable? _shortcutCapture;
+    private int? _shortcutCaptureId;
     private ShortcutRecorder? _shortcutRecorder;
     private readonly System.Windows.Threading.DispatcherTimer _shortcutCaptureTimer = new() { Interval = TimeSpan.FromSeconds(30) };
 
@@ -26,11 +27,7 @@ public partial class MainWindow : Window
         Appearance.Load();
         ApplyAppearance();
         ApplyLanguage();
-        _shortcutCaptureTimer.Tick += (_, _) =>
-        {
-            try { PostMessage(new { type = "shortcut-recorded", shortcut = "" }); EndShortcutCapture(); }
-            catch (Exception ex) { App.Instance.Logger.Error("Kısayollar geri açılamadı.", ex); }
-        };
+        _shortcutCaptureTimer.Tick += (_, _) => CancelShortcutCapture();
         Loaded += OnLoaded;
         SubscribeToModulePanels();
     }
@@ -104,29 +101,62 @@ public partial class MainWindow : Window
         Process.Start(new ProcessStartInfo("explorer.exe") { ArgumentList = { AppData.DirectoryPath }, UseShellExecute = true });
     }
 
-    private void BeginShortcutCapture()
+    private void BeginShortcutCapture(int id)
     {
+        if (!_pageReady || !IsActive)
+        {
+            PostMessage(new { type = "shortcut-recorded", id, shortcut = "" });
+            return;
+        }
+        if (_shortcutCaptureId != id)
+        {
+            _shortcutRecorder?.Dispose();
+            _shortcutRecorder = null;
+        }
         _shortcutCapture ??= App.Instance.Hotkeys.Suspend();
+        _shortcutCaptureId = id;
         _shortcutCaptureTimer.Stop();
         _shortcutCaptureTimer.Start();
     }
 
-    private void BeginShortcutRecording()
+    private void BeginShortcutRecording(int id, bool allowMouse, bool allowWheel)
     {
-        BeginShortcutCapture();
-        _shortcutRecorder?.Dispose();
-        _shortcutRecorder = new ShortcutRecorder(chord => Dispatcher.BeginInvoke(new Action(() =>
-            PostMessage(new { type = "shortcut-recorded", shortcut = chord }))));
+        if (_shortcutCaptureId != id || _shortcutRecorder is not null || !IsActive) return;
+        try
+        {
+            _shortcutRecorder = new ShortcutRecorder(chord =>
+            {
+                if (_shortcutCaptureId == id)
+                    PostMessage(new { type = "shortcut-recorded", id, shortcut = chord });
+            }, allowMouse, allowWheel);
+            _shortcutCaptureTimer.Stop();
+            _shortcutCaptureTimer.Start();
+        }
+        catch
+        {
+            CancelShortcutCapture();
+            throw;
+        }
     }
 
     private void EndShortcutCapture()
     {
         _shortcutRecorder?.Dispose();
         _shortcutRecorder = null;
+        _shortcutCaptureId = null;
         _shortcutCaptureTimer.Stop();
         var capture = _shortcutCapture;
         _shortcutCapture = null;
         capture?.Dispose();
+    }
+
+    private void CancelShortcutCapture()
+    {
+        if (_shortcutCaptureId is not { } id) return;
+        try { EndShortcutCapture(); }
+        catch (Exception error) { App.Instance.Logger.Error("Kısayollar geri açılamadı.", error); }
+        try { PostMessage(new { type = "shortcut-recorded", id, shortcut = "" }); }
+        catch (Exception error) { App.Instance.Logger.Error("Kısayol kaydı iptali arayüze bildirilemedi.", error); }
     }
 
     private static object? ReadSetting(ITweakModule module, SettingDescriptor setting)
@@ -315,18 +345,13 @@ public partial class MainWindow : Window
 
     protected override void OnDeactivated(EventArgs e)
     {
-        if (_shortcutCapture is not null)
-        {
-            PostMessage(new { type = "shortcut-recorded", shortcut = "" });
-            try { EndShortcutCapture(); }
-            catch (Exception error) { App.Instance.Logger.Error("Kısayollar geri açılamadı.", error); }
-        }
+        CancelShortcutCapture();
         base.OnDeactivated(e);
     }
 
     protected override void OnClosing(CancelEventArgs e)
     {
-        EndShortcutCapture();
+        CancelShortcutCapture();
         if (!App.Instance.IsExiting)
         {
             e.Cancel = true;

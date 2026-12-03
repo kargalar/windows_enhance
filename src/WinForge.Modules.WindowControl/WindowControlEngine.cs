@@ -11,8 +11,11 @@ namespace WinForge.Modules.WindowControl;
 internal sealed class WindowControlEngine : IDisposable
 {
     private const int SmartSnapTolerance = 8;
+    private const int HoverRefreshMilliseconds = 125;
+    private const int HoverMaxAgeMilliseconds = 250;
     private readonly Dispatcher _dispatcher = Dispatcher.CurrentDispatcher;
     private readonly DispatcherTimer _timer;
+    private readonly DispatcherTimer _hoverTimer;
     private SharedBorderResize? _sharedBorders;
     private readonly Action<Exception> _report;
     private readonly ITiledResizeContext? _tiledResize;
@@ -24,24 +27,30 @@ internal sealed class WindowControlEngine : IDisposable
     private readonly HashSet<int> _swallowedHotclicks = new();
     private readonly WindowActions _actions;
     private readonly Func<IntPtr, bool, IReadOnlyList<IntPtr>> _candidates;
-    private Native.LowLevelMouseProc? _callback;
+    private readonly Func<POINT?> _hoverCursor;
+    private readonly Func<POINT, IntPtr> _windowAtPoint;
     private Native.LowLevelKeyboardProc? _keyboardCallback;
-    private IntPtr _hook;
+    private IDisposable? _hook;
     private KeyboardHookThread? _keyboardHook;
     private bool _nativeSpaceDown;
-    private WindowControlOptions _options;
+    private volatile WindowControlOptions _options;
+    private WindowControlOptions? _lastHookOptions;
+    private volatile HoverHit? _hoverHit;
+    private bool _hoverPending;
+    private bool _probeTitlebar;
     private volatile Gesture? _gesture;
     private POINT _cursor;
-    private int _generation;
-    private int _dragButton;
+    private volatile int _generation;
+    private volatile int _dragButton;
     private long _lastWheel;
     private WindowGestureClick? _lastGestureClick;
-    private bool _snapSuppressed;
+    private volatile bool _snapSuppressed;
     private bool _spaceDown;
 
     internal WindowControlEngine(WindowControlOptions options, Action<Exception> report, Func<IntPtr, POINT, bool>? placeInZone = null,
         Func<IntPtr, bool, IReadOnlyList<IntPtr>>? candidates = null, Action<IntPtr>? beginZoneDrag = null,
-        Func<IntPtr, bool, bool>? endZoneDrag = null, ITiledResizeContext? tiledResize = null)
+        Func<IntPtr, bool, bool>? endZoneDrag = null, ITiledResizeContext? tiledResize = null,
+        Func<POINT?>? hoverCursor = null, Func<POINT, IntPtr>? windowAtPoint = null)
     {
         _options = options;
         _report = report;
@@ -49,26 +58,36 @@ internal sealed class WindowControlEngine : IDisposable
         _endZoneDrag = endZoneDrag;
         _tiledResize = tiledResize;
         _candidates = candidates ?? WindowActions.Candidates;
+        _hoverCursor = hoverCursor ?? ReadHoverCursor;
+        _windowAtPoint = windowAtPoint ?? Native.WindowFromPoint;
         _actions = new WindowActions(report, placeInZone, _candidates);
         _timer = new DispatcherTimer(DispatcherPriority.Input) { Interval = TimeSpan.FromMilliseconds(8) };
-        _timer.Tick += (_, _) => Guard(UpdateGesture);
+        _timer.Tick += (_, _) => Guard(SampleGesture);
+        _hoverTimer = new DispatcherTimer(DispatcherPriority.Background) { Interval = TimeSpan.FromMilliseconds(16) };
+        _hoverTimer.Tick += (_, _) => _ = RefreshHoverAsync();
     }
 
-    internal bool IsRunning => _hook != IntPtr.Zero;
+    internal bool IsRunning => Volatile.Read(ref _hook) is not null;
 
     internal void Start()
     {
         _dispatcher.VerifyAccess();
         if (IsRunning) return;
-        _callback = Hook;
-        _hook = Native.SetWindowsHookEx(Native.WH_MOUSE_LL, _callback, Native.GetModuleHandle(null), 0);
-        if (_hook == IntPtr.Zero) throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error(), "Pencere kontrolü fare kancası kurulamadı.");
         _keyboardCallback = KeyboardHook;
-        try { _keyboardHook = new KeyboardHookThread(_keyboardCallback); _sharedBorders = new SharedBorderResize(_candidates); }
+        try
+        {
+            _sharedBorders = new SharedBorderResize(_candidates);
+            _keyboardHook = new KeyboardHookThread(_keyboardCallback);
+            _hook = SubscribeMouse(_options.AllowFullscreen);
+            UpdateHoverTimer();
+        }
         catch
         {
-            Native.UnhookWindowsHookEx(_hook);
-            _hook = IntPtr.Zero;
+            _sharedBorders?.Dispose();
+            _sharedBorders = null;
+            _keyboardHook?.Dispose();
+            _keyboardHook = null;
+            _keyboardCallback = null;
             throw;
         }
     }
@@ -76,127 +95,209 @@ internal sealed class WindowControlEngine : IDisposable
     internal void Update(WindowControlOptions options)
     {
         _dispatcher.VerifyAccess();
+        if (_hook is { } previous && _options.AllowFullscreen != options.AllowFullscreen)
+        {
+            _hook = SubscribeMouse(options.AllowFullscreen);
+            previous.Dispose();
+        }
+        _generation++;
         CancelGesture();
-        _heldHotclicks.Clear();
+        _dragButton = 0;
         _lastGestureClick = null;
         _options = options;
+        _hoverHit = null;
+        UpdateHoverTimer();
     }
 
-    private IntPtr Hook(int code, IntPtr wParam, IntPtr lParam)
+    private IDisposable SubscribeMouse(bool allowFullscreen) =>
+        MouseInputHook.Subscribe(ProcessMouseInput, allowFullscreen, Native.WM_LBUTTONDOWN, Native.WM_LBUTTONUP,
+            Native.WM_RBUTTONDOWN, Native.WM_RBUTTONUP, Native.WM_MBUTTONDOWN, Native.WM_MBUTTONUP,
+            Native.WM_XBUTTONDOWN, Native.WM_XBUTTONUP, Native.WM_MOUSEWHEEL, HorizontalWheel);
+
+    internal bool ProcessMouseInput(int message, MSLLHOOKSTRUCT info)
     {
-        if (code < 0) return Native.CallNextHookEx(_hook, code, wParam, lParam);
+        if ((info.flags & 1) != 0 || !IsRunning) return false;
+        var generation = _generation;
+        var options = _options;
+        if (!ReferenceEquals(options, _lastHookOptions))
+        {
+            _lastHookOptions = options;
+            _heldHotclicks.Clear();
+        }
         try
         {
-            var info = Marshal.PtrToStructure<MSLLHOOKSTRUCT>(lParam);
-            if ((info.flags & 1) != 0) return Native.CallNextHookEx(_hook, code, wParam, lParam);
-            var message = (int)wParam;
-            if (_sharedBorders?.Mouse(message, info.pt) == true) return new IntPtr(1);
-            _cursor = info.pt;
+            if (_sharedBorders?.Mouse(message, info.pt) == true) return true;
             var (button, isDown) = Button(message, info.mouseData);
             if (button != 0 && !isDown && _swallowedHotclicks.Remove(button))
             {
                 _heldHotclicks.Remove(button);
-                if (_heldHotclicks.Count == 0 && !ActivationPressed(_options.ActivationKey)) Queue(FinishGesture);
-                return new IntPtr(1);
-            }
-            if (TryTitlebarInput(info, message, button, isDown)) return new IntPtr(1);
-            if (button != 0 && isDown && IsHotclick(_options.Hotclicks, button))
-            {
-                _heldHotclicks.Add(button);
-                _swallowedHotclicks.Add(button);
-                return new IntPtr(1);
+                if (_heldHotclicks.Count == 0 && !ActivationPressed(options.ActivationKey))
+                    Queue(() => FinishGestureAt(info.pt), generation);
+                return true;
             }
             if (button != 0 && !isDown && _swallowedButtons.Remove(button))
             {
                 if (_dragButton == button)
                 {
                     _dragButton = 0;
-                    Queue(FinishGesture);
+                    Queue(() => FinishGestureAt(info.pt), generation);
                 }
-                return new IntPtr(1);
+                return true;
             }
-            if (!ActivationPressed(_options.ActivationKey) && _heldHotclicks.Count == 0) return Native.CallNextHookEx(_hook, code, wParam, lParam);
+            if (HotkeyService.IsCapturing) return false;
+            if (TryTitlebarInput(info, message, button, isDown, options, generation)) return true;
+            if (button != 0 && isDown && IsHotclick(options.Hotclicks, button))
+            {
+                _heldHotclicks.Add(button);
+                _swallowedHotclicks.Add(button);
+                return true;
+            }
             var wheel = message is Native.WM_MOUSEWHEEL or HorizontalWheel;
-            if ((!isDown || button == 0) && !wheel) return Native.CallNextHookEx(_hook, code, wParam, lParam);
+            if ((!isDown || button == 0) && !wheel) return false;
+            if (_heldHotclicks.Count == 0 && !ActivationPressed(options.ActivationKey)) return false;
             if (_dragButton != 0)
             {
                 if (isDown && button == 2 && _gesture is { Edges: ResizeEdges.None })
                 {
                     _swallowedButtons.Add(button);
-                    Queue(() => MaximizeWhileMoving());
-                    return new IntPtr(1);
+                    Queue(() => { _cursor = info.pt; MaximizeWhileMoving(); }, generation);
+                    return true;
                 }
-                return Native.CallNextHookEx(_hook, code, wParam, lParam);
+                return false;
             }
             var key = InputKey(message, button, wheel);
-            if (AlternativePressed(_options.AlternativeKey)) key += "B";
-            var action = _options.Actions.GetValueOrDefault(key, WindowAction.None);
-            if (action == WindowAction.None) return Native.CallNextHookEx(_hook, code, wParam, lParam);
-            var window = InputWindow(info.pt);
-            if (!CanHandleInput(window, info.pt, action)) return Native.CallNextHookEx(_hook, code, wParam, lParam);
-            QueueInput(window, action, info, button, wheel, ReadModifiers());
-            return new IntPtr(1);
+            if (AlternativePressed(options.AlternativeKey)) key += "B";
+            var action = options.Actions.GetValueOrDefault(key, WindowAction.None);
+            if (action == WindowAction.None) return false;
+            var window = InputWindow(info.pt, options);
+            if (!CanHandleInput(window, info.pt, action, options)) return false;
+            QueueInput(window, action, info, button, wheel, ReadModifiers(), generation);
+            return true;
         }
-        catch (Exception exception) { Queue(() => _report(exception)); }
-        return Native.CallNextHookEx(_hook, code, wParam, lParam);
+        catch (Exception exception) { Queue(() => _report(exception), generation); return false; }
     }
 
     private static string InputKey(int message, int button, bool wheel) => wheel ? message == HorizontalWheel ? "HScroll" : "Scroll" : button switch
     { 1 => "LMB", 2 => "RMB", 3 => "MMB", 4 => "MB4", _ => "MB5" };
 
-    private IntPtr InputWindow(POINT point)
+    private IntPtr InputWindow(POINT point, WindowControlOptions options)
     {
-        var hit = Native.WindowFromPoint(point);
+        var hit = _windowAtPoint(point);
         var window = Native.GetAncestor(hit, Native.GA_ROOT);
-        if (_options.SupportMdi)
+        if (options.SupportMdi)
             for (var child = hit; child != IntPtr.Zero && child != window; child = GetParent(child))
                 if (((long)Native.GetWindowLongPtr(child, Native.GWL_EXSTYLE) & MdiChildStyle) != 0) { window = child; break; }
         return window;
     }
 
-    internal void QueueInput(IntPtr window, WindowAction action, MSLLHOOKSTRUCT info, int button, bool wheel, WindowGestureModifiers modifiers)
+    internal void QueueInput(IntPtr window, WindowAction action, MSLLHOOKSTRUCT info, int button, bool wheel, WindowGestureModifiers modifiers, int? generation = null)
     {
         if (wheel)
         {
             var delta = (short)(info.mouseData >> 16);
             if (delta == 0 || Environment.TickCount64 - _lastWheel < 30) return;
             _lastWheel = Environment.TickCount64;
-            Queue(() => Wheel(window, action, Math.Sign(delta), info.pt, modifiers));
+            Queue(() => Wheel(window, action, Math.Sign(delta), info.pt, modifiers), generation);
             return;
         }
         _swallowedButtons.Add(button);
         if (action is WindowAction.Move or WindowAction.Resize) _dragButton = button;
         var timestamp = Environment.TickCount64;
-        Queue(() => Press(window, action, info.pt, button, modifiers, timestamp));
+        Queue(() => Press(window, action, info.pt, button, modifiers, timestamp), generation);
     }
 
-    private bool TryTitlebarInput(MSLLHOOKSTRUCT info, int message, int button, bool isDown)
+    private bool TryTitlebarInput(MSLLHOOKSTRUCT info, int message, int button, bool isDown, WindowControlOptions options, int generation)
     {
         var wheel = message is Native.WM_MOUSEWHEEL or HorizontalWheel;
-        if (_dragButton != 0 || (!isDown && !wheel) || _options.TitlebarMode == "Kapalı") return false;
-        var window = InputWindow(info.pt);
-        var action = TitlebarAction(window, info.pt, InputKey(message, button, wheel),
-            ActivationPressed(_options.ActivationKey) || _heldHotclicks.Count != 0, AlternativePressed(_options.AlternativeKey));
-        if (action == WindowAction.None || !CanHandleInput(window, info.pt, action)) return false;
-        QueueInput(window, action, info, button, wheel, ReadModifiers());
+        if (_dragButton != 0 || (!isDown && !wheel) || options.TitlebarMode == "Kapalı") return false;
+        var action = TitlebarBinding(InputKey(message, button, wheel),
+            ActivationPressed(options.ActivationKey) || _heldHotclicks.Count != 0, AlternativePressed(options.AlternativeKey), options);
+        if (action == WindowAction.None) return false;
+        if (_hoverHit is not { IsTitlebar: true } hit || !hit.Matches(hit.Window, info.pt, options, HoverMaxAgeMilliseconds)) return false;
+        var window = InputWindow(info.pt, options);
+        if (HoverAt(window, info.pt, options)?.IsTitlebar != true || !CanHandleInput(window, info.pt, action, options)) return false;
+        QueueInput(window, action, info, button, wheel, ReadModifiers(), generation);
         return true;
     }
 
     internal WindowAction TitlebarAction(IntPtr window, POINT point, string input, bool activated, bool alternate)
     {
-        var enabled = _options.TitlebarMode switch
+        var action = TitlebarBinding(input, activated, alternate, _options);
+        return action != WindowAction.None && IsTitlebar(window, point) ? action : WindowAction.None;
+    }
+
+    private static WindowAction TitlebarBinding(string input, bool activated, bool alternate, WindowControlOptions options)
+    {
+        var enabled = options.TitlebarMode switch
         {
             "Her zaman" => true,
             "Etkinleştirme tuşuyla" => activated,
             "Etkinleştirme tuşu olmadan" => !activated,
             _ => false
         };
-        if (!enabled) return WindowAction.None;
-        var action = _options.Actions.GetValueOrDefault(input + "T" + (alternate ? "B" : ""), WindowAction.None);
-        if (action == WindowAction.None) return action;
+        return enabled ? options.Actions.GetValueOrDefault(input + "T" + (alternate ? "B" : ""), WindowAction.None) : WindowAction.None;
+    }
+
+    private static bool IsTitlebar(IntPtr window, POINT point)
+    {
         var coordinate = new IntPtr(unchecked((int)((uint)(ushort)point.Y << 16 | (ushort)point.X)));
-        return SendWindowMessageTimeout(window, 0x0084, IntPtr.Zero, coordinate, Native.SMTO_ABORTIFHUNG, 20, out var hit) != IntPtr.Zero && hit == new IntPtr(2)
-            ? action : WindowAction.None;
+        return SendWindowMessageTimeout(window, 0x0084, IntPtr.Zero, coordinate, Native.SMTO_ABORTIFHUNG, 20, out var hit) != IntPtr.Zero && hit == new IntPtr(2);
+    }
+
+    private void UpdateHoverTimer()
+    {
+        _probeTitlebar = _options.TitlebarMode != "Kapalı" && _options.Actions.Any(binding =>
+            binding.Value != WindowAction.None && (binding.Key.EndsWith('T') || binding.Key.EndsWith("TB", StringComparison.Ordinal)));
+        if (IsRunning && (_probeTitlebar || _options.ExcludedWindows.Length != 0)) _hoverTimer.Start();
+        else _hoverTimer.Stop();
+    }
+
+    private HoverHit? HoverAt(IntPtr window, POINT point, WindowControlOptions options) =>
+        _hoverHit is { } hit && hit.Matches(window, point, options, HoverMaxAgeMilliseconds) &&
+        Native.GetWindowRect(window, out var bounds) && WindowBounds.From(bounds) == hit.Bounds ? hit : null;
+
+    private async Task RefreshHoverAsync()
+    {
+        if (_hoverPending || !IsRunning || _dragButton != 0 || HotkeyService.IsCapturing || _hoverCursor() is not { } point) return;
+        var options = _options;
+        var titlebar = _probeTitlebar;
+        if (_hoverHit is { } hit && hit.Matches(hit.Window, point, options, HoverRefreshMilliseconds)) return;
+        var generation = _generation;
+        _hoverPending = true;
+        try
+        {
+            // WM_NCHITTEST and same-process WM_GETTEXT call the target's window procedure.
+            // Only the worker may wait for them. The mouse hook uses a recent result for this exact point.
+            var result = await Task.Run(() => ReadHover(point, options, titlebar));
+            if (IsRunning && generation == _generation) _hoverHit = result;
+        }
+        catch (Exception exception) { _report(exception); }
+        finally { _hoverPending = false; }
+    }
+
+    private static POINT? ReadHoverCursor() => Native.GetCursorPos(out var point) ? point : null;
+
+    private HoverHit ReadHover(POINT point, WindowControlOptions options, bool titlebar)
+    {
+        var window = InputWindow(point, options);
+        Native.GetWindowRect(window, out var bounds);
+        var isTitlebar = window != IntPtr.Zero && titlebar && IsTitlebar(window, point);
+        string? ownTitle = null;
+        if (options.ExcludedWindows.Length != 0 && Native.GetWindowThreadProcessId(window, out var pid) != 0 && pid == Environment.ProcessId)
+        {
+            var text = new StringBuilder(512);
+            if (ReadWindowTextTimeout(window, 0x000D, new IntPtr(text.Capacity), text, Native.SMTO_ABORTIFHUNG, 20, out _) != IntPtr.Zero)
+                ownTitle = text.ToString();
+        }
+        return new(window, point, WindowBounds.From(bounds), options, Environment.TickCount64, isTitlebar, ownTitle);
+    }
+
+    private sealed record HoverHit(IntPtr Window, POINT Point, WindowBounds Bounds, WindowControlOptions Options,
+        long SampledAt, bool IsTitlebar, string? OwnTitle)
+    {
+        internal bool Matches(IntPtr window, POINT point, WindowControlOptions options, int maxAge) =>
+            Window == window && Point.X == point.X && Point.Y == point.Y && ReferenceEquals(Options, options) &&
+            Environment.TickCount64 - SampledAt < maxAge;
     }
 
     internal bool MaximizeWhileMoving()
@@ -210,14 +311,16 @@ internal sealed class WindowControlEngine : IDisposable
 
     private IntPtr KeyboardHook(int code, IntPtr wParam, IntPtr lParam)
     {
-        if (code >= 0)
+        if (code == 0)
         {
             try
             {
                 var info = Marshal.PtrToStructure<KBDLLHOOKSTRUCT>(lParam);
-                if (info.vkCode == 0x20)
+                var message = (int)wParam;
+                _sharedBorders?.ObserveKey(message, info);
+                if (info.vkCode == 0x20 && (_gesture is not null || _nativeSpaceDown))
                 {
-                    var down = (int)wParam is Native.WM_KEYDOWN or Native.WM_SYSKEYDOWN;
+                    var down = message is Native.WM_KEYDOWN or Native.WM_SYSKEYDOWN;
                     if ((info.flags & 0x10) == 0 && (down ? _gesture is not null || _nativeSpaceDown : _nativeSpaceDown))
                     {
                         _nativeSpaceDown = down;
@@ -294,9 +397,9 @@ internal sealed class WindowControlEngine : IDisposable
         Place(window, target);
     }
 
-    private void Queue(Action action)
+    private void Queue(Action action, int? inputGeneration = null)
     {
-        var generation = _generation;
+        var generation = inputGeneration ?? _generation;
         _dispatcher.BeginInvoke(DispatcherPriority.Input, () =>
         {
             if (IsRunning && generation == _generation) Guard(action);
@@ -309,7 +412,9 @@ internal sealed class WindowControlEngine : IDisposable
         catch (Exception exception) { CancelGesture(); _report(exception); }
     }
 
-    internal bool CanHandleInput(IntPtr window, POINT point, WindowAction action)
+    internal bool CanHandleInput(IntPtr window, POINT point, WindowAction action) => CanHandleInput(window, point, action, _options);
+
+    private bool CanHandleInput(IntPtr window, POINT point, WindowAction action, WindowControlOptions options)
     {
         if (window == IntPtr.Zero || !Native.IsWindowVisible(window) || Native.IsIconic(window)) return false;
         Native.GetWindowThreadProcessId(window, out var processId);
@@ -317,20 +422,23 @@ internal sealed class WindowControlEngine : IDisposable
         var ownWindow = processId == Environment.ProcessId;
         if (ownWindow && (action is not (WindowAction.Move or WindowAction.Resize) ||
             ((long)Native.GetWindowLongPtr(window, Native.GWL_EXSTYLE) & Native.WS_EX_NOACTIVATE) != 0)) return false;
-        if ((ownWindow || (action == WindowAction.Resize && !_options.AllowFixedResize)) &&
+        if ((ownWindow || (action == WindowAction.Resize && !options.AllowFixedResize)) &&
             ((long)Native.GetWindowLongPtr(window, WindowStyleIndex) & ResizableStyle) == 0) return false;
         var className = Text(window, true);
         if (className is "Progman" or "WorkerW" or "Shell_TrayWnd" or "Shell_SecondaryTrayWnd" or "#32768" ||
             Native.IsShellSwitcherClass(className)) return false;
-        if (!Native.GetWindowRect(window, out var rectangle)) return false;
-        var bounds = WindowBounds.From(rectangle);
-        var monitor = Monitor(point);
-        if (!_options.AllowFullscreen && !IsZoomed(window) && bounds.X <= monitor.Monitor.Left && bounds.Y <= monitor.Monitor.Top &&
-            bounds.Right >= monitor.Monitor.Right && bounds.Bottom >= monitor.Monitor.Bottom) return false;
-        var processName = Native.ProcessNameOf(processId);
-        if (string.IsNullOrEmpty(processName)) return false;
-        return !WindowGeometry.IsExcluded(_options.ExcludedProcesses, _options.ExcludedWindows,
-            processName + ".exe", Text(window, false), className);
+        if (!options.AllowFullscreen && !IsZoomed(window))
+        {
+            if (!Native.GetWindowRect(window, out var bounds)) return false;
+            var monitor = Monitor(point).Monitor;
+            if (bounds.Left <= monitor.Left && bounds.Top <= monitor.Top && bounds.Right >= monitor.Right && bounds.Bottom >= monitor.Bottom)
+                return false;
+        }
+        if (options.ExcludedProcesses.Length == 0 && options.ExcludedWindows.Length == 0) return true;
+        var processName = options.ExcludedProcesses.Length == 0 ? "" : Native.ProcessNameOf(processId);
+        if (processName is null) return false;
+        var title = options.ExcludedWindows.Length == 0 ? "" : ownWindow ? HoverAt(window, point, options)?.OwnTitle : Text(window, false);
+        return title is not null && !WindowGeometry.IsExcluded(options.ExcludedProcesses, options.ExcludedWindows, processName + ".exe", title, className);
     }
 
     internal void Execute(IntPtr window, WindowAction action, POINT point, WindowGestureModifiers? modifiers = null)
@@ -411,6 +519,7 @@ internal sealed class WindowControlEngine : IDisposable
             bounds = WindowGeometry.RestoreUnderPointer(bounds, normal, point);
         }
         else if (snapNormal is { } snappedNormal) bounds = WindowGeometry.RestoreUnderPointer(bounds, snappedNormal, point);
+        var edges = resize ? WindowGeometry.ResizeRegion(bounds, point, _options.CenterFraction, _options.ResizeCenter) : ResizeEdges.None;
         var minMax = new MinMaxInfo();
         SendMessageTimeout(window, GetMinMaxInfo, IntPtr.Zero, ref minMax, Native.SMTO_ABORTIFHUNG, 20, out _);
         var minWidth = Math.Max(64, minMax.MinTrackSize.X);
@@ -431,7 +540,8 @@ internal sealed class WindowControlEngine : IDisposable
                 {
                     targets.Add(target);
                     visibleTargets.Add(GetFrameInsets(handle, target).Visible(target));
-                    if (_options.StickyResize != "Kapalı" && !IsZoomed(handle) && ((long)Native.GetWindowLongPtr(handle, WindowStyleIndex) & ResizableStyle) != 0)
+                    if (edges != ResizeEdges.None && _options.StickyResize != "Kapalı" && !IsZoomed(handle) &&
+                        ((long)Native.GetWindowLongPtr(handle, WindowStyleIndex) & ResizableStyle) != 0)
                     {
                         Native.GetWindowThreadProcessId(handle, out var neighborProcess);
                         var limits = new MinMaxInfo();
@@ -444,13 +554,26 @@ internal sealed class WindowControlEngine : IDisposable
             }
         }
         Native.GetWindowThreadProcessId(window, out var processId);
-        var edges = resize ? WindowGeometry.ResizeRegion(bounds, point, _options.CenterFraction, _options.ResizeCenter) : ResizeEdges.None;
         var opacity = edges == ResizeEdges.None && _options.MoveOpacity < 255 ? TemporaryOpacity.Create(window, (byte)_options.MoveOpacity) : null;
         _snapSuppressed = false;
         _gesture = new Gesture(window, processId, bounds, point, edges, resize,
             minWidth, minHeight, maxWidth, maxHeight, wasMaximized, targets, visibleTargets, frameInsets, neighbors, opacity, WindowActions.WorkArea(window, point), initialBounds, snapNormal is not null);
         if (_options.AutoFocus || ReadModifiers().Control) WindowActions.Activate(window);
+        _cursor = point;
         _timer.Start();
+    }
+
+    private void SampleGesture()
+    {
+        if (_gesture is not { } gesture) return;
+        if (KeyDown(0x1B) || !SameWindow(gesture.Window, gesture.ProcessId)) { CancelGesture(); return; }
+        if (!Native.GetCursorPos(out var point)) return;
+        var modifiers = ReadModifiers();
+        if (gesture.LastSample is { } previous && previous.X == point.X && previous.Y == point.Y && gesture.LastModifiers == modifiers)
+            return;
+        gesture.LastSample = point;
+        gesture.LastModifiers = modifiers;
+        UpdateGesture(point, modifiers);
     }
 
     private void UpdateGesture() => UpdateGesture(ReadModifiers());
@@ -531,6 +654,12 @@ internal sealed class WindowControlEngine : IDisposable
     {
         _cursor = point;
         UpdateGesture(modifiers);
+    }
+
+    private void FinishGestureAt(POINT point)
+    {
+        _cursor = point;
+        FinishGesture();
     }
 
     internal void FinishGesture() => FinishGesture(ReadModifiers());
@@ -708,18 +837,16 @@ internal sealed class WindowControlEngine : IDisposable
     public void Dispose()
     {
         _dispatcher.VerifyAccess();
+        Interlocked.Exchange(ref _hook, null)?.Dispose();
+        _hoverTimer.Stop();
+        _hoverHit = null;
         _sharedBorders?.Dispose();
         _sharedBorders = null;
         _generation++;
         CancelGesture();
-        if (_hook != IntPtr.Zero) { Native.UnhookWindowsHookEx(_hook); _hook = IntPtr.Zero; }
         _keyboardHook?.Dispose();
         _keyboardHook = null;
-        _callback = null;
         _keyboardCallback = null;
-        _swallowedButtons.Clear();
-        _heldHotclicks.Clear();
-        _swallowedHotclicks.Clear();
         _dragButton = 0;
         _lastGestureClick = null;
         _spaceDown = false;
@@ -767,6 +894,8 @@ internal sealed class WindowControlEngine : IDisposable
         internal HashSet<IntPtr> ChangedNeighbors { get; } = new();
         internal TemporaryOpacity? Opacity { get; } = opacity;
         internal WindowBounds OriginWork { get; } = originWork;
+        internal POINT? LastSample { get; set; }
+        internal WindowGestureModifiers LastModifiers { get; set; }
         internal bool DragStarted { get; set; }
         internal bool ZoneDragStarted { get; set; }
         internal WindowBounds InitialBounds { get; } = initialBounds;

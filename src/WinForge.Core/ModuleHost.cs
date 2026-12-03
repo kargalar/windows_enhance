@@ -255,8 +255,8 @@ public sealed class ModuleHost
                 if (!module.IsActive || module.IsPersistent) continue;
                 try
                 {
-                    if (module is IAsyncTweakModule asyncModule) await asyncModule.DeactivateAsync();
-                    else module.Deactivate();
+                    if (module is IAsyncTweakModule asyncModule) await asyncModule.ShutdownAsync();
+                    else module.Shutdown();
                 }
                 catch (Exception ex) { _log.Error($"Modül kapatılamadı: {module.Id}", ex); }
                 await Task.Yield();
@@ -333,7 +333,7 @@ public sealed class ModuleHost
             if (!module.IsActive || module.IsPersistent) continue;
             try
             {
-                module.Deactivate();
+                module.Shutdown();
             }
             catch (Exception ex)
             {

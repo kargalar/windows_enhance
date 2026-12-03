@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Threading;
@@ -15,6 +16,7 @@ public partial class TilingModule : ITweakModule, IWindowZoneDragProvider, ITile
     private const long WS_OVERLAPPEDWINDOW = 0x00CF0000;
     private const long WS_MAXIMIZE = 0x01000000;
     private const long WS_MINIMIZE = 0x20000000;
+    private const long WS_CAPTION = 0x00C00000;
     private const long WS_THICKFRAME = 0x00040000;
     private const long WS_EX_TOPMOST = 0x00000008;
     private const long WS_EX_TOOLWINDOW = 0x00000080;
@@ -85,11 +87,13 @@ public partial class TilingModule : ITweakModule, IWindowZoneDragProvider, ITile
     private readonly WinEventDelegate _handler;
     private IModuleContext? _context;
     private Timer? _timer;
+    private DesktopDisplayChangeObserver? _displayObserver;
+    private DispatcherTimer? _displayChangeTimer;
     private DispatcherTimer? _zonePlacementTimer;
     private IDisposable? _nextZoneWindowHotkey;
     private IDisposable? _previousZoneWindowHotkey;
     private readonly List<IDisposable> _zoneMoveHotkeys = new();
-    private readonly Dictionary<IntPtr, long> _pendingZoneWindows = new();
+    private readonly Dictionary<IntPtr, (long Deadline, IntPtr CursorMonitor)> _pendingZoneWindows = new();
     private readonly object _pendingZoneWindowsLock = new();
     private int _gap = 8;
     private int _layout;
@@ -97,7 +101,7 @@ public partial class TilingModule : ITweakModule, IWindowZoneDragProvider, ITile
     private bool _noMinimize;
     private int _busy;
     private int _pulses;
-    private bool _dragging;
+    private volatile bool _dragging;
     private readonly Dictionary<IntPtr, RECT> _placed = new();
     private readonly Dictionary<IntPtr, FullscreenWindowState> _fullscreenWindows = new();
     private readonly Dictionary<string, List<IntPtr>> _zoneCycleOrders = new(StringComparer.OrdinalIgnoreCase);
@@ -130,6 +134,7 @@ public partial class TilingModule : ITweakModule, IWindowZoneDragProvider, ITile
     private string _zoneInactiveColor = DefaultZoneInactiveColor;
     private int _zoneBorderThickness = 2;
     private bool _zoneAutoPlaceNewWindows = true;
+    private bool _zonePlaceOnCursorMonitor = true;
     private bool _zoneDragUsesWindowControl;
     private string _dragStartMonitorName = string.Empty;
     private bool _dragStartedWithAllZonesOccupied;
@@ -161,10 +166,18 @@ public partial class TilingModule : ITweakModule, IWindowZoneDragProvider, ITile
         new SettingDescriptor
         {
             Key = "zone-auto-place-new-windows",
-            Label = "Yeni pencereleri boş bölgelere yerleştir",
+            Label = "Yeni pencereleri bölgelere yerleştir",
             Kind = SettingKind.Toggle,
             Default = true,
-            Description = "Yeni açılan uygun pencereleri aynı ekrandaki en az dolu bölgeye yerleştirir."
+            Description = "Yeni açılan uygun pencereleri hedef monitördeki en az dolu bölgeye yerleştirir."
+        },
+        new SettingDescriptor
+        {
+            Key = "zone-place-on-cursor-monitor",
+            Label = "Yeni pencereleri imlecin bulunduğu monitöre taşı",
+            Kind = SettingKind.Toggle,
+            Default = true,
+            Description = "Otomatik bölge yerleştirme açıkken pencerenin açıldığı anda imlecin bulunduğu monitörü hedefler."
         },
         new SettingDescriptor
         {
@@ -345,6 +358,7 @@ public partial class TilingModule : ITweakModule, IWindowZoneDragProvider, ITile
         ReadSettings();
         RegisterZoneWindowSwitchingHotkeys();
         InstallHooks();
+        ObserveDisplayLayout();
         if (_mode == AutoTileMode) StartTileMouseHook();
         Retile();
     }
@@ -352,6 +366,10 @@ public partial class TilingModule : ITweakModule, IWindowZoneDragProvider, ITile
     public void Deactivate()
     {
         IsActive = false;
+        _displayChangeTimer?.Stop();
+        _displayChangeTimer = null;
+        _displayObserver?.Dispose();
+        _displayObserver = null;
         StopTileMouseHook();
         foreach (var window in _fullscreenWindows.Keys.ToArray()) RestoreFullscreenWindow(window, restorePlacement: true);
         _timer?.Dispose();
@@ -421,6 +439,7 @@ public partial class TilingModule : ITweakModule, IWindowZoneDragProvider, ITile
         _zoneInactiveColor = ResolvePaletteColor(settings?.GetString("zone-inactive-color", DefaultZoneInactiveColor), DefaultZoneInactiveColor);
         _zoneBorderThickness = Math.Clamp(settings?.GetInt("zone-border-thickness", 2) ?? 2, 1, 12);
         _zoneAutoPlaceNewWindows = settings?.GetBool("zone-auto-place-new-windows", true) ?? true;
+        _zonePlaceOnCursorMonitor = settings?.GetBool("zone-place-on-cursor-monitor", true) ?? true;
 
         _gap = Math.Clamp(_context?.Settings.GetInt("gap", 8) ?? 8, 0, 48);
         _masterPercent = Math.Clamp(_context?.Settings.GetInt("master-percent", 55) ?? 55, 30, 80);
@@ -560,6 +579,11 @@ public partial class TilingModule : ITweakModule, IWindowZoneDragProvider, ITile
     private static bool TryGetMonitorWorkArea(IntPtr hwnd, out IntPtr monitor, out string monitorName, out RECT workArea)
     {
         monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        return TryGetDisplayWorkArea(monitor, out monitorName, out workArea);
+    }
+
+    private static bool TryGetDisplayWorkArea(IntPtr monitor, out string monitorName, out RECT workArea)
+    {
         var info = new MONITORINFOEX { cbSize = Marshal.SizeOf<MONITORINFOEX>(), szDevice = string.Empty };
         if (monitor == IntPtr.Zero || !GetMonitorInfoEx(monitor, ref info))
         {
@@ -651,6 +675,56 @@ public partial class TilingModule : ITweakModule, IWindowZoneDragProvider, ITile
         _context?.Log.Info(_mode == ZoneMoveMode ? "FancyZones etkin." : "Otomatik döşeme etkin.");
     }
 
+    private void ObserveDisplayLayout()
+    {
+        var timer = new DispatcherTimer(DispatcherPriority.Background) { Interval = TimeSpan.FromMilliseconds(100) };
+        timer.Tick += (_, _) =>
+        {
+            timer.Stop();
+            if (IsActive) ReflowDisplayLayout();
+        };
+        try
+        {
+            _displayObserver = new DesktopDisplayChangeObserver(() =>
+            {
+                timer.Stop();
+                timer.Start();
+            });
+            _displayChangeTimer = timer;
+        }
+        catch (Win32Exception error) { _context?.Log.Error("Ekran düzeni bildirimleri izlenemedi.", error); }
+    }
+
+    private void ReflowDisplayLayout()
+    {
+        if (_mode == AutoTileMode)
+        {
+            if (_dragging)
+            {
+                lock (_autoTileLock) _dragSlots.Clear();
+            }
+            Interlocked.Exchange(ref _pulses, 5);
+            Restart(40);
+            return;
+        }
+
+        _zoneCycleOrders.Clear();
+        if (_dragging)
+        {
+            _dragStartedWithAllZonesOccupied = false;
+            ClearZoneSelection();
+        }
+
+        foreach (var window in _fullscreenWindows.Keys.ToArray())
+        {
+            if (!Native.IsWindow(window)) { _fullscreenWindows.Remove(window); continue; }
+            if (Native.IsIconic(window) ||
+                !TryGetMonitorBounds(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), out var bounds)) continue;
+            Native.SetWindowPos(window, IntPtr.Zero, bounds.Left, bounds.Top, bounds.Right - bounds.Left, bounds.Bottom - bounds.Top,
+                SWP_NOZORDER | Native.SWP_NOACTIVATE | Native.SWP_ASYNCWINDOWPOS);
+        }
+    }
+
     private void Hook(uint min, uint max)
     {
         var flags = WINEVENT_OUTOFCONTEXT | (_mode == AutoTileMode ? WINEVENT_SKIPOWNPROCESS : 0);
@@ -697,8 +771,11 @@ public partial class TilingModule : ITweakModule, IWindowZoneDragProvider, ITile
     private void QueueNewWindowForZonePlacement(IntPtr hwnd)
     {
         if (!IsActive || hwnd == IntPtr.Zero) return;
+        var cursorMonitor = _zonePlaceOnCursorMonitor && Native.GetCursorPos(out var cursor)
+            ? MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST)
+            : IntPtr.Zero;
         lock (_pendingZoneWindowsLock)
-            _pendingZoneWindows.TryAdd(hwnd, Environment.TickCount64 + (long)NewWindowPlacementTimeout.TotalMilliseconds);
+            _pendingZoneWindows.TryAdd(hwnd, (Environment.TickCount64 + (long)NewWindowPlacementTimeout.TotalMilliseconds, cursorMonitor));
         // Do not debounce: unrelated SHOW events must not delay an opening window.
         _zonePlacementTimer?.Start();
     }
@@ -818,13 +895,13 @@ public partial class TilingModule : ITweakModule, IWindowZoneDragProvider, ITile
             return;
         }
 
-        KeyValuePair<IntPtr, long>[] pending;
+        KeyValuePair<IntPtr, (long Deadline, IntPtr CursorMonitor)>[] pending;
         lock (_pendingZoneWindowsLock)
             pending = _pendingZoneWindows.ToArray();
 
-        foreach (var (hwnd, deadline) in pending)
+        foreach (var (hwnd, placement) in pending)
         {
-            if (PlaceNewWindowInAvailableZone(hwnd) || Environment.TickCount64 >= deadline)
+            if (PlaceNewWindowInZone(hwnd, placement.CursorMonitor) || Environment.TickCount64 >= placement.Deadline)
                 lock (_pendingZoneWindowsLock) _pendingZoneWindows.Remove(hwnd);
         }
         lock (_pendingZoneWindowsLock)
@@ -832,27 +909,24 @@ public partial class TilingModule : ITweakModule, IWindowZoneDragProvider, ITile
     }
 
     // False keeps an opening window queued while its title, frame or visibility initializes.
-    private bool PlaceNewWindowInAvailableZone(IntPtr hwnd)
+    private bool PlaceNewWindowInZone(IntPtr hwnd, IntPtr cursorMonitor)
     {
         if (!Native.IsWindow(hwnd) || _fullscreenWindows.ContainsKey(hwnd) || _placed.ContainsKey(hwnd)) return true;
         if (IsPermanentlyNonTileable(hwnd)) return true;
         if (!Native.IsWindowVisible(hwnd) || Native.IsIconic(hwnd) || hwnd == _draggedWindow ||
-            !IsResizableWindow(hwnd) || !TryTileableCore(hwnd, out var monitor, out var workArea, allowMaximized: true) ||
-            !TryGetMonitorWorkArea(hwnd, out _, out var monitorName, out _)) return false;
+            !IsResizableWindow(hwnd) || !TryTileableCore(hwnd, out var monitor, out _, forNewWindowPlacement: true)) return false;
+
+        if (_zonePlaceOnCursorMonitor && cursorMonitor != monitor &&
+            TryGetDisplayWorkArea(cursorMonitor, out var monitorName, out var workArea))
+            monitor = cursorMonitor;
+        else if (!TryGetDisplayWorkArea(monitor, out monitorName, out workArea))
+            return false;
 
         ApplyMonitorGridProfile(monitorName);
         var zones = CreateZones(workArea);
         if (zones.Count == 0) return false;
 
-        var occupancy = CountOccupiedZones(zones, monitor, hwnd);
-        if (AreAllZonesOccupied(occupancy))
-        {
-            EnterTrueFullscreen(hwnd, monitor);
-            return _fullscreenWindows.ContainsKey(hwnd);
-        }
-
-        var targetZone = FindLeastOccupiedZone(occupancy);
-        if (targetZone < 0) return false;
+        var targetZone = FindLeastOccupiedZone(CountOccupiedZones(zones, monitor, hwnd));
         if (IsZoomed(hwnd)) ShowWindow(hwnd, SW_RESTORE);
         Move(hwnd, zones[targetZone]);
         return _placed.ContainsKey(hwnd);
@@ -860,6 +934,9 @@ public partial class TilingModule : ITweakModule, IWindowZoneDragProvider, ITile
 
     private static bool IsResizableWindow(IntPtr hwnd) =>
         (Native.GetWindowLongPtr(hwnd, GWL_STYLE).ToInt64() & WS_THICKFRAME) != 0;
+
+    private static bool IsExplorerFolderWindow(IntPtr hwnd) =>
+        Native.ClassNameOf(hwnd) is "CabinetWClass" or "ExploreWClass";
 
     private int[] CountOccupiedZones(IReadOnlyList<RECT> zones, IntPtr monitor, IntPtr excludedWindow)
     {
@@ -898,7 +975,7 @@ public partial class TilingModule : ITweakModule, IWindowZoneDragProvider, ITile
         {
             lock (_autoTileLock)
             {
-                if (_dragging) return;
+                if (!IsActive || _dragging) return;
                 var windows = Collect();
                 if (_order.Count == 0) _tileRatios.Clear();
                 _tileLayouts.Clear();
@@ -1080,18 +1157,8 @@ public partial class TilingModule : ITweakModule, IWindowZoneDragProvider, ITile
         rows = _zoneLayout switch { 2 => 2, 3 => _zoneRows, _ => 1 };
     }
 
-    private bool TryGetWorkArea(POINT cursor, out RECT workArea, out string monitorName)
-    {
-        workArea = default;
-        monitorName = string.Empty;
-        var monitor = MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
-        var info = new MONITORINFOEX { cbSize = Marshal.SizeOf<MONITORINFOEX>(), szDevice = string.Empty };
-        if (monitor == IntPtr.Zero || !GetMonitorInfoEx(monitor, ref info)) return false;
-
-        workArea = info.rcWork;
-        monitorName = info.szDevice.TrimEnd('\0');
-        return workArea.Right - workArea.Left >= 200 && workArea.Bottom - workArea.Top >= 200;
-    }
+    private static bool TryGetWorkArea(POINT cursor, out RECT workArea, out string monitorName) =>
+        TryGetDisplayWorkArea(MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST), out monitorName, out workArea);
 
     private void ApplyMonitorGridProfile(string monitorName)
     {
@@ -1169,9 +1236,9 @@ public partial class TilingModule : ITweakModule, IWindowZoneDragProvider, ITile
     }
 
     private bool TryTileable(IntPtr hwnd, out IntPtr monitor, out RECT work)
-        => TryTileableCore(hwnd, out monitor, out work, allowMaximized: false);
+        => TryTileableCore(hwnd, out monitor, out work, forNewWindowPlacement: false);
 
-    private bool TryTileableCore(IntPtr hwnd, out IntPtr monitor, out RECT work, bool allowMaximized)
+    private bool TryTileableCore(IntPtr hwnd, out IntPtr monitor, out RECT work, bool forNewWindowPlacement)
     {
         monitor = IntPtr.Zero;
         work = default;
@@ -1195,7 +1262,7 @@ public partial class TilingModule : ITweakModule, IWindowZoneDragProvider, ITile
             if (Native.IsIconic(hwnd)) return false;
         }
         var maximized = IsZoomed(hwnd);
-        if (maximized && !allowMaximized) return false;
+        if (maximized && !forNewWindowPlacement) return false;
 
         monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
         var info = new MONITORINFO { cbSize = Marshal.SizeOf<MONITORINFO>() };
@@ -1206,7 +1273,13 @@ public partial class TilingModule : ITweakModule, IWindowZoneDragProvider, ITile
         var height = rect.Bottom - rect.Top;
         if (width < 80 || height < 80) return false;
 
-        if (!(allowMaximized && maximized) && Covers(rect, info.rcMonitor) && !IsOurPlacement(hwnd, rect)) return false;
+        if (Covers(rect, info.rcMonitor) && !IsOurPlacement(hwnd, rect))
+        {
+            // Explorer can reopen a normal, captioned folder window at the size of the monitor.
+            var captionedExplorer = forNewWindowPlacement && IsExplorerFolderWindow(hwnd) &&
+                (Native.GetWindowLongPtr(hwnd, GWL_STYLE).ToInt64() & WS_CAPTION) == WS_CAPTION;
+            if (!forNewWindowPlacement || (!maximized && !captionedExplorer)) return false;
+        }
 
         work = info.rcWork;
         return work.Right - work.Left >= 200 && work.Bottom - work.Top >= 200;

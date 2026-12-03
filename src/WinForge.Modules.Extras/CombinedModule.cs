@@ -10,7 +10,9 @@ public abstract class CombinedModule : ITweakModule, IAsyncTweakModule
     private readonly SemaphoreSlim _gate = new(1, 1);
     private IModuleContext? _context;
 
-    protected CombinedModule(params Part[] parts)
+    protected CombinedModule(params Part[] parts) : this([], parts) { }
+
+    protected CombinedModule(IReadOnlyList<SettingDescriptor> extraSettings, params Part[] parts)
     {
         _parts = parts;
         Settings = parts.SelectMany(part => new[]
@@ -21,7 +23,7 @@ public abstract class CombinedModule : ITweakModule, IAsyncTweakModule
             Key = setting.Key, Label = setting.Label, Kind = setting.Kind, Default = setting.Default,
             Description = setting.Description, Section = setting.Section is null ? part.Label : part.Label + " · " + setting.Section,
             Min = setting.Min, Max = setting.Max, Options = setting.Options, OptionLabels = setting.OptionLabels, Execute = setting.Execute
-        }))).ToArray();
+        }))).Concat(extraSettings).ToArray();
     }
 
     public abstract string Id { get; }
@@ -31,6 +33,7 @@ public abstract class CombinedModule : ITweakModule, IAsyncTweakModule
     public string? Warning => string.Join(" ", _parts.Where(part => part.Module.IsActive)
         .Select(part => part.Module.Warning).Where(warning => !string.IsNullOrWhiteSpace(warning))) is { Length: > 0 } warning ? warning : null;
     public bool IsActive { get; private set; }
+    public virtual bool IsPersistent => false;
     public IReadOnlyList<SettingDescriptor> Settings { get; }
 
     public void Initialize(IModuleContext context)
@@ -42,9 +45,11 @@ public abstract class CombinedModule : ITweakModule, IAsyncTweakModule
     public void Activate() => ChangeAsync(true, false).GetAwaiter().GetResult();
     public void Apply() => ChangeAsync(false, false).GetAwaiter().GetResult();
     public void Deactivate() => StopAsync(false).GetAwaiter().GetResult();
+    public void Shutdown() => StopAsync(false, shutdown: true).GetAwaiter().GetResult();
     public Task ActivateAsync() => ChangeAsync(true, true);
     public Task ApplyAsync() => ChangeAsync(false, true);
     public Task DeactivateAsync() => StopAsync(true);
+    public Task ShutdownAsync() => StopAsync(true, shutdown: true);
 
     private async Task ChangeAsync(bool activating, bool asynchronous)
     {
@@ -82,20 +87,29 @@ public abstract class CombinedModule : ITweakModule, IAsyncTweakModule
         finally { _gate.Release(); }
     }
 
-    private async Task StopAsync(bool asynchronous)
+    private async Task StopAsync(bool asynchronous, bool shutdown = false)
     {
         await _gate.WaitAsync();
-        try { await StopPartsAsync(asynchronous); }
+        try { await StopPartsAsync(asynchronous, shutdown); }
         finally { _gate.Release(); }
     }
 
-    private async Task StopPartsAsync(bool asynchronous)
+    private async Task StopPartsAsync(bool asynchronous, bool shutdown = false)
     {
         IsActive = false;
         List<Exception> errors = [];
         foreach (var part in _parts.Reverse())
         {
-            try { await StopPartAsync(part.Module, asynchronous); }
+            try
+            {
+                var module = part.Module;
+                if (!shutdown) await StopPartAsync(module, asynchronous);
+                else
+                {
+                    if (asynchronous && module is IAsyncTweakModule asyncModule) await asyncModule.ShutdownAsync();
+                    else module.Shutdown();
+                }
+            }
             catch (Exception error) { errors.Add(error); }
         }
         if (errors.Count > 0) throw new AggregateException(errors);

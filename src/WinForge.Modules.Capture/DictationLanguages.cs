@@ -1,10 +1,18 @@
+using WinForge.Dictation;
+
 namespace WinForge.Modules.Capture;
 
 internal static class DictationLanguages
 {
+    public const string TurkishEnglish = "tr-en";
+
+    public static bool UsesTurkishEnglishPrompt(DictationConfiguration configuration) =>
+        configuration.Language == TurkishEnglish && !configuration.Translate;
+
     public static readonly IReadOnlyDictionary<string, string> All = new Dictionary<string, string>
     {
         ["auto"] = "Otomatik algıla",
+        [TurkishEnglish] = "Türkçe + İngilizce",
         ["tr"] = "Türkçe",
         ["en"] = "English",
         ["zh"] = "中文",

@@ -163,7 +163,7 @@ public sealed class MouseSpotlightModule : IModuleComponent
             _mouse.MiddleButtonDown += point => Flash(point, GetClickColor("click-color-middle", Colors.Cyan), "middle");
             _mouse.XButtonDown += (point, button) => Flash(point,
                 GetClickColor(button == 1 ? "click-color-x1" : "click-color-x2", button == 1 ? Colors.LimeGreen : Colors.Red), "side");
-            _mouse.Install();
+            _mouse.Install(Native.WM_LBUTTONDOWN, Native.WM_RBUTTONDOWN, Native.WM_MBUTTONDOWN, Native.WM_XBUTTONDOWN);
 
             RefreshCrosshairs();
             IsActive = true;

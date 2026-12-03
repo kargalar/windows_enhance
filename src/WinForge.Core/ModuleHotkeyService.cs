@@ -8,4 +8,7 @@ public sealed class ModuleHotkeyService(IHotkeyService hotkeys, string moduleNam
 
     public IDisposable Register(uint modifiers, uint virtualKey, Action callback, string owner) =>
         hotkeys.Register(modifiers, virtualKey, callback, $"{moduleName} → {owner}");
+
+    public IDisposable Reserve(uint modifiers, uint virtualKey, string owner) =>
+        hotkeys.Reserve(modifiers, virtualKey, $"{moduleName} → {owner}");
 }

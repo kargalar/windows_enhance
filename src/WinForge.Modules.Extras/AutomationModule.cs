@@ -324,10 +324,12 @@ public sealed class AutomationModule : ITweakModule, IModulePanel
         if (action == "pause") { SetPaused(payload.GetProperty("paused").GetBoolean()); return; }
         if (action == "capture-begin")
         {
+            _captureTimer.Stop();
+            _captureTimer.Start();
+            if (_capturing) return;
             _capturing = true;
             StopAll();
             ClearRegistrations();
-            _captureTimer.Start();
             PublishState();
             return;
         }
@@ -381,6 +383,7 @@ public sealed class AutomationModule : ITweakModule, IModulePanel
     private void EndCapture()
     {
         _captureTimer.Stop();
+        if (!_capturing) return;
         _capturing = false;
         ClearRegistrations();
         try { RegisterShortcuts(); }

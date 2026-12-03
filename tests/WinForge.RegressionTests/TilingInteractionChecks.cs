@@ -1,5 +1,8 @@
 using System.Reflection;
 using System.Runtime.InteropServices;
+using System.Text.Json;
+using System.Windows;
+using System.Windows.Controls;
 using System.Windows.Threading;
 using WinForge.Core;
 
@@ -40,10 +43,54 @@ internal static class TilingInteractionChecks
 
         VerifySharedTileResize(tilingType, check);
         VerifyGridBounds(tilingType, check);
+        VerifyPreviewUpdates(tilingType, check);
         VerifyDragLifecycle(tilingType, check);
+        VerifyDisplayNotifications(tilingType, check);
         VerifyFullscreenStacking(tilingType, check, originallyTopmost: false);
         VerifyFullscreenStacking(tilingType, check, originallyTopmost: true);
         VerifyNewWindowPlacement(tilingType, check);
+        VerifyNewWindowPlacementInFullGrid(tilingType, check);
+    }
+
+    private static void VerifyPreviewUpdates(Type tilingType, Action<bool, string> check)
+    {
+        var previewType = tilingType.Assembly.GetType("WinForge.Modules.Tiling.ZonePreviewWindow")!;
+        var feature = new PreviewFeature();
+        var window = (Window)Activator.CreateInstance(previewType, feature)!;
+        var show = previewType.GetMethod("ShowZones")!;
+        var hide = previewType.GetMethod("ClosePreview")!;
+        var work = new RECT { Left = 100, Top = 100, Right = 500, Bottom = 400 };
+        RECT[] zones = [work with { Right = 300 }, work with { Left = 300 }];
+        int[] selected = [0];
+        void Show() => show.Invoke(window, [work, zones, selected, 1.0, null, true, "#4CC2FF", "#6B6B6B", 2]);
+        try
+        {
+            for (var i = 0; i < 30; i++) Show();
+            check(window.IsVisible && feature.Updates == 1,
+                "Thirty identical preview ticks send one state update to the feature surface");
+            selected[0] = 1;
+            Show();
+            zones[0].Right--;
+            Show();
+            hide.Invoke(window, null);
+            Show();
+            check(window.IsVisible && feature.Updates == 3,
+                "Zone geometry and selection changes publish immediately, and reopening reuses the current preview");
+        }
+        finally { window.Close(); }
+    }
+
+    private sealed class PreviewFeature : IFeatureUiService, IFeatureUiSurface
+    {
+        public int Updates { get; private set; }
+        public FrameworkElement Element { get; } = new Border();
+        public event Action<string, JsonElement>? MessageReceived { add { } remove { } }
+        public void SetState(object state) => Updates++;
+        public IFeatureUiSurface CreateSurface(string view) => this;
+        public IFeatureUiWindow Open(string key, string view, string title, FeatureUiWindowOptions options) => throw new NotSupportedException();
+        public Task<bool> ConfirmAsync(string title, string message, string confirmLabel, string cancelLabel) => throw new NotSupportedException();
+        public Task ShowMessageAsync(string title, string message, string closeLabel) => throw new NotSupportedException();
+        public void Dispose() { }
     }
 
     private static void VerifySharedTileResize(Type tilingType, Action<bool, string> check)
@@ -102,6 +149,9 @@ internal static class TilingInteractionChecks
         var placed = (Dictionary<IntPtr, RECT>)tilingType.GetField("_placed", flags)!.GetValue(module)!;
         var queue = tilingType.GetMethod("QueueNewWindowForZonePlacement", InstanceMethods)!;
         var flush = tilingType.GetMethod("PlacePendingWindowsInZones", InstanceMethods)!;
+        check(module.Settings.Any(setting => setting.Key == "zone-place-on-cursor-monitor" &&
+              setting.Kind == SettingKind.Toggle && setting.Default is true),
+            "FancyZones enables cursor-monitor placement by default");
         using var large = new NativeWindowFixture($"WinForge.Zone.Large.{Guid.NewGuid():N}", "Large opening window",
             new RECT { Left = 100, Top = 100, Right = 500, Bottom = 400 }, 0x00CF0000, 0);
         using var delayed = new NativeWindowFixture($"WinForge.Zone.Delayed.{Guid.NewGuid():N}", "",
@@ -143,6 +193,8 @@ internal static class TilingInteractionChecks
             check(placed.ContainsKey(maximized.Handle) && !IsZoomed(maximized.Handle),
                 "A window launched maximized is restored and fitted to an available zone");
 
+            VerifyCursorMonitorPlacement(check);
+
             tilingType.GetField("_zoneAutoPlaceNewWindows", flags)!.SetValue(module, false);
             using var disabled = new NativeWindowFixture($"WinForge.Zone.Disabled.{Guid.NewGuid():N}", "Auto placement disabled",
                 new RECT { Left = 100, Top = 100, Right = 500, Bottom = 400 }, 0x00CF0000, 0);
@@ -152,6 +204,95 @@ internal static class TilingInteractionChecks
             check(!placed.ContainsKey(disabled.Handle), "Disabling automatic zone placement leaves opening windows alone");
         }
         finally { module.Deactivate(); }
+    }
+
+    private static void VerifyNewWindowPlacementInFullGrid(Type tilingType, Action<bool, string> check)
+    {
+        var fancyType = tilingType.Assembly.GetType("WinForge.Modules.Tiling.FancyZonesModule")!;
+        var module = (ITweakModule)Activator.CreateInstance(fancyType)!;
+        var display = DesktopDisplays.Enumerate()[0];
+        var work = display.WorkArea;
+        var middle = work.Left + (work.Right - work.Left) / 2;
+        const uint overlappedWindow = 0x00CF0000;
+        using var left = new NativeWindowFixture("WinForge.Zone.OccupiedLeft", "Left zone", work with { Right = middle }, overlappedWindow, 0);
+        using var right = new NativeWindowFixture("WinForge.Zone.OccupiedRight", "Right zone", work with { Left = middle }, overlappedWindow, 0);
+        var openingBounds = new RECT { Left = middle - 120, Top = work.Top + 30, Right = middle + 120, Bottom = work.Top + 190 };
+        var openingWindows = new List<NativeWindowFixture>();
+        left.Show();
+        right.Show();
+        module.Activate();
+        try
+        {
+            tilingType.GetField("_zonePlaceOnCursorMonitor", InstanceMethods)!.SetValue(module, false);
+            var zones = (IReadOnlyList<RECT>)tilingType.GetMethod("CreateZones", InstanceMethods)!.Invoke(module, [work])!;
+            var occupancy = (int[])tilingType.GetMethod("CountOccupiedZones", InstanceMethods)!
+                .Invoke(module, [zones, display.Handle, IntPtr.Zero])!;
+            check(occupancy.Length == 2 && occupancy.All(count => count > 0), "Both zones are occupied before opening more windows");
+            var queue = tilingType.GetMethod("QueueNewWindowForZonePlacement", InstanceMethods)!;
+            var flush = tilingType.GetMethod("PlacePendingWindowsInZones", InstanceMethods)!;
+            var findZone = tilingType.GetMethod("FindBestZone", StaticMethods)!;
+            for (var index = 0; index < 4; index++)
+            {
+                var isExplorer = index == 3;
+                var window = new NativeWindowFixture(isExplorer ? "CabinetWClass" : $"WinForge.Zone.Overflow.{Guid.NewGuid():N}",
+                    $"Opening window {index + 1}", isExplorer ? display.Bounds : openingBounds, overlappedWindow, 0);
+                openingWindows.Add(window);
+                window.Show();
+                if (index == 0) ShowWindow(window.Handle, 3);
+                var expectedZone = occupancy[0] <= occupancy[1] ? 0 : 1;
+                occupancy[expectedZone]++;
+                queue.Invoke(module, [window.Handle]);
+                flush.Invoke(module, null);
+                check(Native.GetWindowRect(window.Handle, out var bounds) &&
+                      (int)findZone.Invoke(null, [zones, bounds])! == expectedZone &&
+                      bounds.Right - bounds.Left < (work.Right - work.Left) * 3 / 4 &&
+                      (Native.GetWindowLongPtr(window.Handle, WindowStyleIndex).ToInt64() & 0x00C00000) == 0x00C00000 &&
+                      !IsZoomed(window.Handle),
+                    $"FancyZones places opening window {index + 1} in the first least occupied zone with its normal frame");
+            }
+        }
+        finally
+        {
+            module.Deactivate();
+            foreach (var window in openingWindows) window.Dispose();
+        }
+    }
+
+    private static void VerifyCursorMonitorPlacement(Action<bool, string> check)
+    {
+        var displays = DesktopDisplays.Enumerate();
+        if (displays.Count < 2)
+        {
+            Console.WriteLine("SKIP: Cursor-monitor placement requires two displays.");
+            return;
+        }
+
+        var source = displays[0];
+        var target = displays[1];
+        using var delayed = new NativeWindowFixture($"WinForge.Zone.CursorMonitor.{Guid.NewGuid():N}", "",
+            new RECT
+            {
+                Left = source.WorkArea.Left + 40, Top = source.WorkArea.Top + 40,
+                Right = source.WorkArea.Left + 440, Bottom = source.WorkArea.Top + 340
+            }, 0x00CF0000, 0);
+        if (!Native.GetCursorPos(out var originalCursor)) throw new InvalidOperationException("Could not read the placement fixture cursor.");
+        try
+        {
+            if (!SetCursorPos(target.WorkArea.Left + 40, target.WorkArea.Top + 40))
+                throw new InvalidOperationException("Could not move the placement fixture cursor to the target display.");
+            delayed.Show();
+            PumpPlacementTimer();
+            check(DesktopDisplays.ForWindow(delayed.Handle).Handle == source.Handle,
+                "A window opening on a different monitor waits for its title");
+
+            if (!SetCursorPos(source.WorkArea.Left + 40, source.WorkArea.Top + 40))
+                throw new InvalidOperationException("Could not move the placement fixture cursor back to the source display.");
+            SetWindowText(delayed.Handle, "Opening window on the cursor monitor");
+            PumpPlacementTimer();
+            check(DesktopDisplays.ForWindow(delayed.Handle).Handle == target.Handle,
+                "FancyZones places the ready window on the monitor under the cursor when it opened");
+        }
+        finally { SetCursorPos(originalCursor.X, originalCursor.Y); }
     }
 
     private static void PumpPlacementTimer()
@@ -226,6 +367,62 @@ internal static class TilingInteractionChecks
     [DllImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool SetCursorPos(int x, int y);
+
+    private static void VerifyDisplayNotifications(Type tilingType, Action<bool, string> check)
+    {
+        const int displayChange = 0x007E;
+        const int setWorkArea = 0x002F;
+        var auto = (ITweakModule)Activator.CreateInstance(tilingType)!;
+        var active = tilingType.GetProperty(nameof(ITweakModule.IsActive))!;
+        var observe = tilingType.GetMethod("ObserveDisplayLayout", InstanceMethods)!;
+        var observerField = tilingType.GetField("_displayObserver", InstanceMethods)!;
+        var scheduled = 0;
+        using var layoutTimer = new Timer(_ => Interlocked.Increment(ref scheduled), null, Timeout.Infinite, Timeout.Infinite);
+        active.SetValue(auto, true);
+        tilingType.GetField("_timer", InstanceMethods)!.SetValue(auto, layoutTimer);
+        IntPtr watch;
+        try
+        {
+            observe.Invoke(auto, null);
+            watch = ((DesktopDisplayChangeObserver)observerField.GetValue(auto)!).Handle;
+            SendWindowMessage(watch, Native.WM_SETTINGCHANGE, 0, 0);
+            PumpPlacementTimer();
+            check(Volatile.Read(ref scheduled) == 0, "Unrelated Windows preferences do not schedule automatic retiling");
+            SendWindowMessage(watch, displayChange, 0, 0);
+            SendWindowMessage(watch, Native.WM_SETTINGCHANGE, setWorkArea, 0);
+            PumpPlacementTimer();
+            check(Volatile.Read(ref scheduled) == 1, "Windows display and work-area messages coalesce into one auto-tile request");
+        }
+        finally { auto.Deactivate(); }
+        check(!Native.IsWindow(watch), "Deactivating tiling releases the Windows display message window");
+
+        var zonesType = tilingType.Assembly.GetType("WinForge.Modules.Tiling.FancyZonesModule")!;
+        var zones = (ITweakModule)Activator.CreateInstance(zonesType)!;
+        var original = new RECT { Left = 100, Top = 100, Right = 500, Bottom = 400 };
+        using var window = new NativeWindowFixture($"WinForge.Tiling.Display.{Guid.NewGuid():N}", "Display transition fixture",
+            original, 0x00CF0000, 0);
+        window.Show();
+        Native.GetWindowRect(window.Handle, out var originalBounds);
+        active.SetValue(zones, true);
+        try
+        {
+            observe.Invoke(zones, null);
+            var display = DesktopDisplays.ForWindow(window.Handle);
+            tilingType.GetMethod("EnterTrueFullscreen", InstanceMethods)!.Invoke(zones, [window.Handle, display.Handle]);
+            Native.SetWindowPos(window.Handle, 0, original.Left, original.Top, 400, 300, 0x0004 | Native.SWP_NOACTIVATE);
+            watch = ((DesktopDisplayChangeObserver)observerField.GetValue(zones)!).Handle;
+            SendWindowMessage(watch, displayChange, 0, 0);
+            PumpPlacementTimer();
+            check(Native.GetWindowRect(window.Handle, out var fullscreen) && fullscreen.Equals(display.Bounds),
+                "FancyZones reflows a tracked fullscreen window on the Windows display message");
+        }
+        finally { zones.Deactivate(); }
+        check(Native.GetWindowRect(window.Handle, out var restored) && restored.Equals(originalBounds),
+            "Reflowing a fullscreen window keeps its original placement available for restore");
+    }
+
+    [DllImport("user32.dll", EntryPoint = "SendMessageW")]
+    private static extern nint SendWindowMessage(nint window, int message, nint wParam, nint lParam);
 
     private static void VerifyFullscreenStacking(Type tilingType, Action<bool, string> check, bool originallyTopmost)
     {

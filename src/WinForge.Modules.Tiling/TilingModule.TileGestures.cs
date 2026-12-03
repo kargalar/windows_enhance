@@ -1,4 +1,3 @@
-using System.Runtime.InteropServices;
 using System.Windows.Threading;
 using WinForge.Core;
 using RECT = WinForge.Core.RECT;
@@ -10,11 +9,11 @@ public partial class TilingModule
     private readonly Dictionary<(IntPtr Monitor, int Layout, int Count), RatioRect[]> _tileRatios = new();
     private readonly List<TileLayout> _tileLayouts = new();
     private readonly List<RECT> _recordedBounds = new();
-    private Native.LowLevelMouseProc? _tileMouseCallback;
-    private IntPtr _tileMouseHook;
+    private IDisposable? _tileMouseHook;
     private DispatcherTimer? _tileGestureTimer;
-    private TileGesture? _tileGesture;
-    private POINT _tileCursor;
+    private volatile TileGesture? _tileGesture;
+    private POINT _lastTileCursor;
+    private bool _tileReleaseQueued;
     private TiledResizeGesture? _tiledResizeGesture;
     private sealed record TiledResizeGesture(TileLayout Layout, int Index, POINT Start, int? VerticalEdge, int? HorizontalEdge)
     {
@@ -42,53 +41,74 @@ public partial class TilingModule
     private void StartTileMouseHook()
     {
         _tileGestureTimer = new DispatcherTimer(DispatcherPriority.Input) { Interval = TimeSpan.FromMilliseconds(16) };
-        _tileGestureTimer.Tick += (_, _) => UpdateTileGesture();
-        _tileMouseCallback = TileMouseHook;
-        _tileMouseHook = Native.SetWindowsHookEx(Native.WH_MOUSE_LL, _tileMouseCallback, Native.GetModuleHandle(null), 0);
-        if (_tileMouseHook == IntPtr.Zero) _context?.Log.Error("Döşeme fare kancası kurulamadı.");
+        var timer = _tileGestureTimer;
+        timer.Tick += (_, _) =>
+        {
+            if (Native.GetCursorPos(out var cursor)) UpdateTileGesture(cursor);
+        };
+        try
+        {
+            _tileMouseHook = MouseInputHook.Subscribe((kind, mouse) => TileMouseHook(timer, kind, mouse),
+                Native.WM_LBUTTONDOWN, Native.WM_LBUTTONUP);
+        }
+        catch (Exception error) { _context?.Log.Error("Döşeme fare kancası kurulamadı.", error); }
     }
 
     private void StopTileMouseHook()
     {
-        _tileGestureTimer?.Stop();
-        _tileGestureTimer = null;
-        if (_tileMouseHook != IntPtr.Zero) Native.UnhookWindowsHookEx(_tileMouseHook);
-        _tileMouseHook = IntPtr.Zero;
-        _tileGesture = null;
-        _tiledResizeGesture = null;
-        _tileLayouts.Clear();
-        _tileRatios.Clear();
+        Interlocked.Exchange(ref _tileMouseHook, null)?.Dispose();
+        Interlocked.Exchange(ref _tileGestureTimer, null)?.Stop();
+        lock (_autoTileLock)
+        {
+            _tileGesture = null;
+            _tiledResizeGesture = null;
+            _tileLayouts.Clear();
+            _tileRatios.Clear();
+        }
     }
 
-    private IntPtr TileMouseHook(int code, IntPtr message, IntPtr data)
+    private bool TileMouseHook(DispatcherTimer timer, int kind, MSLLHOOKSTRUCT mouse)
     {
-        if (code < 0) return Native.CallNextHookEx(_tileMouseHook, code, message, data);
-        var mouse = Marshal.PtrToStructure<MSLLHOOKSTRUCT>(data);
-        if ((mouse.flags & 1) != 0) return Native.CallNextHookEx(_tileMouseHook, code, message, data);
-        var kind = message.ToInt32();
-        _tileCursor = mouse.pt;
-        if (kind == 0x0201 && (GetAsyncKeyState(0x12) & 0x8000) != 0 &&
-            (GetAsyncKeyState(0x09) & 0x8000) == 0 && (GetAsyncKeyState(0x73) & 0x8000) == 0)
+        if ((mouse.flags & 1) != 0 || Volatile.Read(ref _tileGestureTimer) != timer) return false;
+        if (kind == Native.WM_LBUTTONUP)
         {
-            lock (_autoTileLock)
+            if (_tileGesture is not { } active || _tileReleaseQueued) return false;
+            _tileReleaseQueued = true;
+            timer.Dispatcher.BeginInvoke(DispatcherPriority.Input, new Action(() =>
             {
-                foreach (var layout in _tileLayouts)
+                if (!ReferenceEquals(_tileGesture, active)) return;
+                timer.Stop();
+                FinishTileGesture(mouse.pt);
+            }));
+            return true;
+        }
+
+        if (_tileGesture is not null || HotkeyService.IsCapturing ||
+            (GetAsyncKeyState(0x12) & 0x8000) == 0 || (GetAsyncKeyState(0x09) & 0x8000) != 0 ||
+            (GetAsyncKeyState(0x73) & 0x8000) != 0 || !Monitor.TryEnter(_autoTileLock)) return false;
+
+        try
+        {
+            if (_dragging || Volatile.Read(ref _tileGestureTimer) != timer) return false;
+            foreach (var layout in _tileLayouts)
+            {
+                var index = Array.FindIndex(layout.Bounds, r => mouse.pt.X >= r.Left && mouse.pt.X < r.Right && mouse.pt.Y >= r.Top && mouse.pt.Y < r.Bottom);
+                if (index < 0 || !Native.GetWindowRect(layout.Handles[index], out var windowBounds)) continue;
+                var gesture = new TileGesture(layout, index, mouse.pt, false, 0, false, windowBounds);
+                _tileGesture = gesture;
+                _tileReleaseQueued = false;
+                _dragging = true;
+                timer.Dispatcher.BeginInvoke(DispatcherPriority.Input, new Action(() =>
                 {
-                    var index = Array.FindIndex(layout.Bounds, r => mouse.pt.X >= r.Left && mouse.pt.X < r.Right && mouse.pt.Y >= r.Top && mouse.pt.Y < r.Bottom);
-                    if (index < 0 || !Native.GetWindowRect(layout.Handles[index], out var windowBounds)) continue;
-                    _tileGesture = new TileGesture(layout, index, mouse.pt, false, 0, false, windowBounds);
-                    _dragging = true;
-                    _tileGestureTimer?.Start();
-                    return new IntPtr(1);
-                }
+                    if (!ReferenceEquals(_tileGesture, gesture)) return;
+                    _lastTileCursor = gesture.Start;
+                    timer.Start();
+                }));
+                return true;
             }
         }
-        if (kind == 0x0202 && _tileGesture != null)
-        {
-            FinishTileGesture();
-            return new IntPtr(1);
-        }
-        return Native.CallNextHookEx(_tileMouseHook, code, message, data);
+        finally { Monitor.Exit(_autoTileLock); }
+        return false;
     }
 
     public bool BeginTiledResize(IntPtr window, POINT start, int edges)
@@ -160,17 +180,14 @@ public partial class TilingModule
         Restart(1);
     }
 
-    private void UpdateTileGesture()
+    private void UpdateTileGesture(POINT cursor)
     {
-        var gesture = _tileGesture;
-        if (gesture == null) return;
-        lock (_autoTileLock)
-        {
-            var rect = gesture.WindowBounds;
-            Native.SetWindowPos(gesture.Layout.Handles[gesture.Index], IntPtr.Zero,
-                rect.Left + _tileCursor.X - gesture.Start.X, rect.Top + _tileCursor.Y - gesture.Start.Y,
-                0, 0, SWP_NOZORDER | Native.SWP_NOSIZE | Native.SWP_NOACTIVATE);
-        }
+        if (_tileGesture is not { } gesture || cursor.X == _lastTileCursor.X && cursor.Y == _lastTileCursor.Y) return;
+        _lastTileCursor = cursor;
+        var rect = gesture.WindowBounds;
+        Native.SetWindowPos(gesture.Layout.Handles[gesture.Index], IntPtr.Zero,
+            rect.Left + cursor.X - gesture.Start.X, rect.Top + cursor.Y - gesture.Start.Y, 0, 0,
+            SWP_NOZORDER | Native.SWP_NOSIZE | Native.SWP_NOACTIVATE | Native.SWP_ASYNCWINDOWPOS);
     }
 
     private static RECT[] ResizeSharedEdge(RECT[] original, int index, bool vertical, int edge, int delta, int gap)
@@ -212,23 +229,22 @@ public partial class TilingModule
         return bounds;
     }
 
-    private void FinishTileGesture()
+    private void FinishTileGesture(POINT cursor)
     {
         var gesture = _tileGesture;
         if (gesture == null) return;
-        UpdateTileGesture();
+        UpdateTileGesture(cursor);
         lock (_autoTileLock)
         {
             if (!gesture.Resize)
             {
                 var slots = gesture.Layout.Handles.Zip(gesture.Layout.Bounds, (handle, bounds) => (handle, bounds)).ToArray();
-                var target = FindTileDropTarget(slots, _tileCursor);
+                var target = FindTileDropTarget(slots, cursor);
                 if (Native.IsWindow(target)) SwapTileOrder(_order, gesture.Layout.Handles[gesture.Index], target);
             }
             _tileGesture = null;
             _dragging = false;
         }
-        _tileGestureTimer?.Stop();
         Interlocked.Exchange(ref _pulses, 5);
         Restart(1);
     }

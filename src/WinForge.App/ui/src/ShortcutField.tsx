@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
 import { t } from './localization';
 
+let nextCaptureId = 0;
+
 const keys: Record<string, string> = {
   Minus: 'OemMinus', Equal: 'OemPlus', Comma: 'OemComma', Period: 'OemPeriod',
   Semicolon: 'OemSemicolon', Quote: 'OemQuotes', Slash: 'OemQuestion',
@@ -18,14 +20,14 @@ function chord(key: string, event: Modifiers) {
   return [event.ctrlKey && 'Ctrl', event.altKey && 'Alt', event.shiftKey && 'Shift', event.metaKey && 'Win', key].filter(Boolean).join('+');
 }
 
-export function ShortcutField({ value, label, onChange, onCommit, onCapture, allowMouse = false, allowWheel = false, capturing = true }: {
+export function ShortcutField({ value, label, onChange, onCommit, onCapture, allowMouse = false, allowWheel = false }: {
   value: string; label: string; onChange: (value: string) => void; onCommit?: (value: string) => void;
-  onCapture?: (active: boolean) => void; allowMouse?: boolean; allowWheel?: boolean; capturing?: boolean;
+  onCapture?: (active: boolean) => void; allowMouse?: boolean; allowWheel?: boolean;
 }) {
   const [recording, setRecording] = useState(false);
   const input = useRef<HTMLInputElement>(null);
   const recordingRef = useRef(false);
-  const editingRef = useRef(false);
+  const captureId = useRef<number | null>(null);
   const latest = useRef(value);
   latest.current = value;
   const callbacks = useRef({ onCapture, onChange, onCommit });
@@ -33,15 +35,17 @@ export function ShortcutField({ value, label, onChange, onCommit, onCapture, all
   const end = () => {
     recordingRef.current = false;
     setRecording(false);
-    if (!editingRef.current) return;
-    editingRef.current = false;
+    const id = captureId.current;
+    if (id === null) return;
+    captureId.current = null;
+    window.chrome?.webview?.postMessage({ command: 'shortcut.capture-end', payload: { id } });
     callbacks.current.onCapture?.(false);
-    window.chrome?.webview?.postMessage({ command: 'shortcut.capture-end', payload: {} });
   };
   const begin = () => {
-    if (editingRef.current) return;
-    editingRef.current = true;
-    window.chrome?.webview?.postMessage({ command: 'shortcut.capture-begin', payload: {} });
+    if (captureId.current !== null) return;
+    const id = ++nextCaptureId;
+    captureId.current = id;
+    window.chrome?.webview?.postMessage({ command: 'shortcut.capture-begin', payload: { id } });
     callbacks.current.onCapture?.(true);
   };
   const change = (next: string) => { latest.current = next; callbacks.current.onChange(next); };
@@ -53,24 +57,21 @@ export function ShortcutField({ value, label, onChange, onCommit, onCapture, all
   useEffect(() => {
     const bridge = window.chrome?.webview;
     const receive = (event: MessageEvent) => {
-      if (!recordingRef.current || event.data?.type !== 'shortcut-recorded') return;
+      if (event.data?.type !== 'shortcut-recorded' || captureId.current === null || event.data.id !== captureId.current) return;
       const next = String(event.data.shortcut ?? '');
       if (!next) { end(); return; }
-      if (/Mouse/.test(next) && !allowMouse || /Wheel/.test(next) && !(allowMouse || allowWheel)) {
-        bridge?.postMessage({ command: 'shortcut.record-begin', payload: {} }); return;
-      }
-      finish(next);
+      if (recordingRef.current) finish(next);
     };
     bridge?.addEventListener?.('message', receive);
     return () => bridge?.removeEventListener?.('message', receive);
-  }, [allowMouse, allowWheel]);
-  useEffect(() => () => {
-    if (!editingRef.current) return;
-    editingRef.current = false;
-    callbacks.current.onCapture?.(false);
-    window.chrome?.webview?.postMessage({ command: 'shortcut.capture-end', payload: {} });
   }, []);
-  useEffect(() => { if (!capturing && recordingRef.current) end(); }, [capturing]);
+  useEffect(() => () => {
+    const id = captureId.current;
+    if (id === null) return;
+    captureId.current = null;
+    window.chrome?.webview?.postMessage({ command: 'shortcut.capture-end', payload: { id } });
+    callbacks.current.onCapture?.(false);
+  }, []);
   return <div className="input-action-row" onBlur={event => {
     if (event.currentTarget.contains(event.relatedTarget as Node | null)) return;
     const wasRecording = recordingRef.current;
@@ -78,33 +79,36 @@ export function ShortcutField({ value, label, onChange, onCommit, onCapture, all
     if (!wasRecording) callbacks.current.onCommit?.(latest.current.trim());
   }}>
     <input ref={input} className="white-control" aria-label={label} value={recording ? t('shortcut.recording') : value} readOnly={recording}
-      onFocus={begin} onChange={event => change(event.target.value)}
+      onFocus={begin} onChange={event => { begin(); change(event.target.value); }}
       onKeyDown={event => {
         if (!recordingRef.current) {
           if (event.key === 'Enter') { event.preventDefault(); end(); callbacks.current.onCommit?.(latest.current.trim()); }
           return;
         }
         event.preventDefault(); event.stopPropagation();
-        if (event.key === 'Escape') { end(); return; }
-        if (['Control', 'Alt', 'Shift', 'Meta', 'AltGraph'].includes(event.key)) return;
+        if (event.repeat || event.nativeEvent.isComposing || ['Control', 'Alt', 'Shift', 'Meta', 'AltGraph', 'Dead', 'Unidentified', 'Process'].includes(event.key)) return;
         const key = event.code.startsWith('Key') ? event.code.slice(3) : event.code.startsWith('Digit') ? event.code.slice(5) : /^Numpad\d$/.test(event.code) ? 'NumPad' + event.code.slice(6) : keys[event.code] ?? keys[event.key] ?? event.key;
-        finish(chord(key, event));
+        const next = chord(key, event);
+        if (next === 'Escape') { end(); return; }
+        finish(next);
       }}
       onMouseDown={event => {
         if (!recordingRef.current || !allowMouse) return;
+        const key = ['MouseLeft', 'MouseMiddle', 'MouseRight', 'MouseX1', 'MouseX2'][event.button];
+        if (!key) return;
         event.preventDefault();
-        finish(chord(['MouseLeft', 'MouseMiddle', 'MouseRight', 'MouseX1', 'MouseX2'][event.button], event));
+        finish(chord(key, event));
       }}
       onContextMenu={event => { if (recordingRef.current) event.preventDefault(); }}
       onWheel={event => {
-        if (!recordingRef.current || !(allowMouse || allowWheel)) return;
+        if (!recordingRef.current || !(allowMouse || allowWheel) || event.deltaY === 0) return;
         event.stopPropagation();
         finish(chord(event.deltaY < 0 ? 'WheelUp' : 'WheelDown', event));
       }} />
     <button type="button" className="secondary-button" onClick={() => {
       if (recordingRef.current) { end(); return; }
       begin(); recordingRef.current = true; setRecording(true); input.current?.focus();
-      window.chrome?.webview?.postMessage({ command: 'shortcut.record-begin', payload: {} });
+      window.chrome?.webview?.postMessage({ command: 'shortcut.record-begin', payload: { id: captureId.current, allowMouse, allowWheel: allowMouse || allowWheel } });
     }}>{recording ? t('shortcut.cancel') : allowMouse ? t('shortcut.assignKeyMouse') : t('shortcut.assignKey')}</button>
   </div>;
 }

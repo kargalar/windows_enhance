@@ -1,11 +1,5 @@
 using System.Runtime.InteropServices;
-using System.Text;
-using System.Text.Json;
-using System.Text.RegularExpressions;
-using System.Windows;
-using System.Windows.Controls;
 using System.Windows.Input;
-using System.Windows.Media;
 using System.Windows.Threading;
 using WinForge.Core;
 
@@ -18,13 +12,16 @@ public sealed class DisplayBrightnessModule : ITweakModule
     private IModuleContext? _context;
     private DisplayBrightnessWindow? _window;
     private DispatcherTimer? _scheduleTimer;
+    private volatile Dispatcher? _dispatcher;
     private IDisposable? _dimBrightnessHotkey;
     private IDisposable? _brightenBrightnessHotkey;
     private GlobalMouseHook? _brightnessMouseHook;
-    private readonly SemaphoreSlim _brightnessAdjustmentGate = new(1, 1);
-    private readonly object _hotkeySessionSync = new();
-    private DisplayBrightnessSession? _hotkeyBrightnessSession;
-    private Task<DisplayBrightnessSession>? _hotkeyBrightnessDiscovery;
+    private volatile DisplayBrightnessWorker? _brightnessWorker;
+    private volatile bool _shortcutsRegistered;
+    private int _shortcutStep;
+    private int _overlayRevision;
+    private long _overlayRequestVersion;
+    private readonly Dictionary<string, (long Version, int Value)> _overlayRequests = new(StringComparer.OrdinalIgnoreCase);
     private int? _lastScheduledBrightness;
     private bool _scheduleApplying;
 
@@ -94,10 +91,10 @@ public sealed class DisplayBrightnessModule : ITweakModule
             new SettingDescriptor
             {
                 Key = "brightness-hotkeys-enabled",
-                Label = "İmleçteki ekran için parlaklık kısayolları",
+                Label = "Tüm ekranlar için parlaklık kısayolları",
                 Kind = SettingKind.Toggle,
                 Default = false,
-                Description = "Ctrl+Alt+F11 parlaklığı azaltır, Ctrl+Alt+F12 artırır. Yalnızca imlecin bulunduğu ekran değiştirilir."
+                Description = "Ctrl+Alt+F11 parlaklığı azaltır, Ctrl+Alt+F12 artırır. Desteklenen tüm ekranlar kendi mevcut seviyelerine göre ayarlanır."
             },
             new SettingDescriptor
             {
@@ -133,34 +130,60 @@ public sealed class DisplayBrightnessModule : ITweakModule
     public void Activate()
     {
         IsActive = true;
+        var dispatcher = Dispatcher.CurrentDispatcher;
+        _dispatcher = dispatcher;
+        _brightnessWorker = new DisplayBrightnessWorker(
+            (worker, result) => dispatcher.InvokeAsync(() => OnBrightnessResult(worker, result)),
+            error => _context?.Log.Error("Ekran parlaklığı denetimleri hazırlanamadı.", error),
+            DisplayBrightnessSession.DiscoverBrightnessOnly);
         Microsoft.Win32.SystemEvents.DisplaySettingsChanged += OnDisplaySettingsChanged;
         Microsoft.Win32.SystemEvents.PowerModeChanged += OnPowerModeChanged;
+        Microsoft.Win32.SystemEvents.TimeChanged += OnTimeChanged;
         RegisterBrightnessHotkeys();
-        StartHotkeyBrightnessDiscovery();
-        UpdateScheduleTimer();
+        RefreshSchedule();
     }
 
     public void Deactivate()
     {
         IsActive = false;
+        _dispatcher = null;
         Microsoft.Win32.SystemEvents.DisplaySettingsChanged -= OnDisplaySettingsChanged;
         Microsoft.Win32.SystemEvents.PowerModeChanged -= OnPowerModeChanged;
+        Microsoft.Win32.SystemEvents.TimeChanged -= OnTimeChanged;
         _scheduleTimer?.Stop();
         _scheduleTimer = null;
         _lastScheduledBrightness = null;
         ReleaseBrightnessHotkeys();
-        DisposeHotkeyBrightnessSessionIfIdle();
+        _shortcutsRegistered = false;
+        var worker = _brightnessWorker;
+        _brightnessWorker = null;
+        worker?.Dispose();
+        _scheduleApplying = false;
+        _overlayRequests.Clear();
         _window?.Close();
         _window = null;
     }
 
-    private void OnDisplaySettingsChanged(object? sender, EventArgs e) => DisposeHotkeyBrightnessSessionIfIdle();
+    private void OnDisplaySettingsChanged(object? sender, EventArgs e)
+    {
+        _brightnessWorker?.Invalidate(_shortcutsRegistered);
+        QueueScheduleRefresh(displayChanged: true);
+    }
 
     private void OnPowerModeChanged(object? sender, Microsoft.Win32.PowerModeChangedEventArgs e)
     {
-        if (e.Mode == Microsoft.Win32.PowerModes.Resume)
-            DisposeHotkeyBrightnessSessionIfIdle();
+        if (e.Mode != Microsoft.Win32.PowerModes.Resume) return;
+        _brightnessWorker?.Invalidate(_shortcutsRegistered);
+        QueueScheduleRefresh();
     }
+
+    private void OnTimeChanged(object? sender, EventArgs e) => QueueScheduleRefresh();
+
+    private void QueueScheduleRefresh(bool displayChanged = false) => _dispatcher?.InvokeAsync(() =>
+    {
+        if (displayChanged) _lastScheduledBrightness = null;
+        RefreshSchedule();
+    }, DispatcherPriority.Background);
 
     public void Apply()
     {
@@ -168,15 +191,22 @@ public sealed class DisplayBrightnessModule : ITweakModule
         if (IsActive)
         {
             RegisterBrightnessHotkeys();
-            UpdateScheduleTimer();
+            RefreshSchedule();
         }
     }
 
     private void RegisterBrightnessHotkeys()
     {
+        var wasRegistered = _shortcutsRegistered;
+        _shortcutsRegistered = false;
         ReleaseBrightnessHotkeys();
-        if (_context?.Settings.GetBool("brightness-hotkeys-enabled", false) != true) return;
+        if (_context?.Settings.GetBool("brightness-hotkeys-enabled", false) != true)
+        {
+            if (wasRegistered) _brightnessWorker?.Invalidate(prepare: false, discardShortcutSteps: true);
+            return;
+        }
 
+        _shortcutStep = Math.Clamp(_context.Settings.GetInt("brightness-hotkey-step", 5), 1, 20);
         try
         {
             var dimHotkey = ParseBrightnessHotkey(_context.Settings.GetString("brightness-dim-hotkey", DefaultDimBrightnessHotkey));
@@ -188,19 +218,20 @@ public sealed class DisplayBrightnessModule : ITweakModule
             RegisterBrightnessShortcut(brightenHotkey, 1);
             if (dimHotkey.WheelDirection != 0 || brightenHotkey.WheelDirection != 0)
             {
-                var dispatcher = Dispatcher.CurrentDispatcher;
                 _brightnessMouseHook = new GlobalMouseHook
                 {
-                    EventFilter = input => IsActive && _context is not null &&
-                        HandleBrightnessWheel(input, GetPressedHotkeyModifiers(), dimHotkey, brightenHotkey,
-                            direction => dispatcher.BeginInvoke(new Action(() => _ = AdjustBrightnessAsync(direction))))
+                    EventFilter = input => input.Message == Native.WM_MOUSEWHEEL && _shortcutsRegistered &&
+                        HandleBrightnessWheel(input, GetPressedHotkeyModifiers(), dimHotkey, brightenHotkey, QueueBrightnessAdjustment)
                 };
-                _brightnessMouseHook.Install();
+                _brightnessMouseHook.Install(allowFullscreen: true, Native.WM_MOUSEWHEEL);
             }
+            _shortcutsRegistered = true;
+            if (!wasRegistered) _brightnessWorker?.Invalidate(prepare: true);
         }
         catch (Exception exception)
         {
             ReleaseBrightnessHotkeys();
+            if (wasRegistered) _brightnessWorker?.Invalidate(prepare: false, discardShortcutSteps: true);
             _context.Log.Error("Power Display parlaklık kısayolları kaydedilemedi.", exception);
             _context.Notify($"Power Display parlaklık kısayolları kaydedilemedi: {exception.Message}");
         }
@@ -210,7 +241,7 @@ public sealed class DisplayBrightnessModule : ITweakModule
     {
         if (shortcut.WheelDirection != 0) return;
         var registration = _context!.Hotkeys.Register(shortcut.Modifiers, shortcut.VirtualKey,
-            () => _ = AdjustBrightnessAsync(direction));
+            () => QueueBrightnessAdjustment(direction));
         if (direction < 0) _dimBrightnessHotkey = registration;
         else _brightenBrightnessHotkey = registration;
     }
@@ -296,238 +327,123 @@ public sealed class DisplayBrightnessModule : ITweakModule
         _brightnessMouseHook = null;
     }
 
-    private async Task AdjustBrightnessAsync(int direction)
+    private void QueueBrightnessAdjustment(int direction)
     {
-        if (!IsActive || _context is null) return;
-        var step = Math.Clamp(_context.Settings.GetInt("brightness-hotkey-step", 5), 1, 20);
-        await _brightnessAdjustmentGate.WaitAsync();
-        try
-        {
-            if (!IsActive || _context is null) return;
-            var result = await Task.Run(() =>
-            {
-                var session = _hotkeyBrightnessSession;
-                if (session is not null && session.NeedsBrightnessRediscovery)
-                {
-                    session.Dispose();
-                    session = _hotkeyBrightnessSession = null;
-                }
-                if (session is null)
-                {
-                    Task<DisplayBrightnessSession> discovery;
-                    lock (_hotkeySessionSync)
-                        discovery = _hotkeyBrightnessDiscovery ??= Task.Run(DisplayBrightnessSession.Discover);
-                    session = discovery.GetAwaiter().GetResult();
-                    if (session.NeedsBrightnessRediscovery)
-                    {
-                        session.Dispose();
-                        session = DisplayBrightnessSession.Discover();
-                    }
-                    _hotkeyBrightnessSession = session;
-                    lock (_hotkeySessionSync)
-                        if (ReferenceEquals(_hotkeyBrightnessDiscovery, discovery)) _hotkeyBrightnessDiscovery = null;
-                }
-                var outcome = session.AdjustBrightnessForAllDisplays(step * direction);
-                var monitors = OverlayMonitors(session);
-                if (outcome.Failed > 0 || outcome.Supported == 0)
-                {
-                    session.Dispose();
-                    _hotkeyBrightnessSession = null;
-                }
-                return (Outcome: outcome, Monitors: monitors);
-            });
-            if (!IsActive) return;
-            var monitors = result.Monitors;
-            var outcome = result.Outcome;
-            if (outcome.Supported == 0)
-                _context.Notify("Bağlı ekranlarda desteklenen bir parlaklık denetimi bulunamadı.");
-            else if (outcome.Failed > 0)
-                _context.Notify($"Ekran parlaklığı: {outcome.Applied}/{outcome.Supported} ekrana uygulandı; {outcome.Failed} hata.");
-            ShowBrightnessOutcome(outcome, monitors);
-        }
-        catch (Exception exception)
-        {
-            _context.Log.Error("Power Display kısayoluyla parlaklık değiştirilemedi.", exception);
-            _context.Notify("Ekran parlaklığı değiştirilemedi: " + exception.Message);
-        }
-        finally
-        {
-            if (!IsActive)
-                Interlocked.Exchange(ref _hotkeyBrightnessSession, null)?.Dispose();
-            _brightnessAdjustmentGate.Release();
-        }
+        if (_shortcutsRegistered)
+            _brightnessWorker?.Adjust(_shortcutStep * direction);
     }
 
-    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, int> _overlayBrightnessRequests = new();
-
-    private static IReadOnlyList<BrightnessOverlayMonitor> OverlayMonitors(DisplayBrightnessSession session) =>
-        session.Monitors.Where(m => m.SupportsBrightness || m.VcpBrightness is not null)
-            .Select(m => new BrightnessOverlayMonitor(m.Id, m.Name, m.Percent)).ToArray();
-
-    private async Task SetOverlayBrightnessAsync(string id, int percent)
+    private void OnBrightnessResult(DisplayBrightnessWorker worker, DisplayBrightnessWorker.Result result)
     {
-        var request = _overlayBrightnessRequests.AddOrUpdate(id, 1, (_, previous) => previous + 1);
-        await _brightnessAdjustmentGate.WaitAsync();
-        try
+        if (!ReferenceEquals(_brightnessWorker, worker)) return;
+        if (result.Request.IsSchedule)
         {
-            if (!IsActive || _overlayBrightnessRequests[id] != request) return;
-            var result = await Task.Run(() =>
+            _scheduleApplying = false;
+            var applied = false;
+            if (result.Error is { } scheduleError)
+                _context?.Log.Error("Power Display zamanlanmış parlaklığı uygulanamadı.", scheduleError);
+            else if (worker.IsCurrent(result.Revision))
             {
-                if (_hotkeyBrightnessSession is { } cached && cached.NeedsBrightnessRediscovery)
-                {
-                    cached.Dispose();
-                    _hotkeyBrightnessSession = null;
-                }
-                var session = _hotkeyBrightnessSession ??= DisplayBrightnessSession.Discover();
-                var success = session.SetBrightness(id, percent, out _);
-                var monitors = OverlayMonitors(session);
-                if (!success)
-                {
-                    session.Dispose();
-                    _hotkeyBrightnessSession = null;
-                }
-                return (success, monitors);
-            });
-            if (_overlayBrightnessRequests[id] == request)
-            {
-                var status = result.success ? null : "Parlakl?k de?i?tirilemedi";
-                if (_context is IDisplayBrightnessOverlayContext overlay)
-                    overlay.ShowDisplayBrightness(percent, "all-displays", status: status, monitors: result.monitors,
-                        onMonitorBrightnessChanged: (monitorId, value) => _ = SetOverlayBrightnessAsync(monitorId, value));
+                applied = result.Applied > 0 || result.Supported == 0;
+                if (applied) _lastScheduledBrightness = result.Request.Percent;
+                if (result.Failed > 0)
+                    _context?.Log.Error($"Power Display zamanlanmış parlaklığı {result.Applied}/{result.Supported} ekrana uygulandı, {result.Failed} hata oluştu.");
             }
-        }
-        catch (Exception exception)
-        {
-            _context?.Log.Error("G?sterge ?zerinden parlakl?k de?i?tirilemedi.", exception);
-        }
-        finally
-        {
-            if (!IsActive) Interlocked.Exchange(ref _hotkeyBrightnessSession, null)?.Dispose();
-            _brightnessAdjustmentGate.Release();
-        }
-    }
-
-    private void ShowBrightnessOutcome((int Supported, int Applied, int Failed, int? Brightness) result,
-        IReadOnlyList<BrightnessOverlayMonitor> monitors)
-    {
-        if (!IsActive || _context is not IDisplayBrightnessOverlayContext overlay) return;
-        var connected = DesktopDisplays.Enumerate().Count;
-        var status = result.Supported == 1 && connected == 1 && result.Failed == 0 ? null
-            : $"{result.Applied}/{Math.Max(connected, result.Supported)} monit?re uyguland?";
-        if (result.Failed > 0) status += $" ? {result.Failed} hata";
-        if (result.Supported > 0 && result.Supported < connected)
-            status += $" ? {connected - result.Supported} monit?rde denetim bulunamad?";
-        if (result.Supported == 0) status = "Parlakl?k denetimi desteklenmiyor";
-        overlay.ShowDisplayBrightness(result.Brightness ?? 0, "all-displays", status: status, monitors: monitors,
-            onMonitorBrightnessChanged: (id, value) => _ = SetOverlayBrightnessAsync(id, value));
-    }
-
-    private void DisposeHotkeyBrightnessSessionIfIdle()
-    {
-        if (!_brightnessAdjustmentGate.Wait(0)) return;
-        try
-        {
-            Interlocked.Exchange(ref _hotkeyBrightnessSession, null)?.Dispose();
-            Task<DisplayBrightnessSession>? discovery;
-            lock (_hotkeySessionSync)
-            {
-                discovery = _hotkeyBrightnessDiscovery;
-                _hotkeyBrightnessDiscovery = null;
-            }
-            if (discovery is not null) _ = DisposeDiscoveredSessionAsync(discovery);
-        }
-        finally { _brightnessAdjustmentGate.Release(); }
-    }
-
-    private void StartHotkeyBrightnessDiscovery()
-    {
-        lock (_hotkeySessionSync)
-            _hotkeyBrightnessDiscovery ??= Task.Run(DisplayBrightnessSession.Discover);
-    }
-
-    private static async Task DisposeDiscoveredSessionAsync(Task<DisplayBrightnessSession> discovery)
-    {
-        try { (await discovery.ConfigureAwait(false)).Dispose(); }
-        catch { }
-    }
-
-    private void UpdateScheduleTimer()
-    {
-        var settings = _context?.Settings;
-        if (!IsActive || settings?.GetBool("brightness-schedule-enabled", false) != true)
-        {
-            _scheduleTimer?.Stop();
-            _scheduleTimer = null;
+            RefreshSchedule(applied ? null : result.Request.Percent);
             return;
         }
 
-        if (!DisplayBrightnessSchedule.TryGetTarget(DateTime.Now,
-                settings.GetString("day-start-time", "07:00"), settings.GetInt("day-brightness", 75),
-                settings.GetString("night-start-time", "20:00"), settings.GetInt("night-brightness", 35), out _))
+        if (!worker.IsCurrent(result.Revision) || _context is not IDisplayBrightnessOverlayContext overlay) return;
+        if (_overlayRevision != result.Revision)
         {
-            _scheduleTimer?.Stop();
-            _scheduleTimer = null;
-            _ = ApplyScheduledBrightnessAsync();
-            return;
+            _overlayRequests.Clear();
+            _overlayRevision = result.Revision;
+        }
+        var monitorId = result.Request.MonitorId;
+        if (monitorId is not null)
+        {
+            if (_overlayRequests.GetValueOrDefault(monitorId).Version != result.Request.Version) return;
+            _overlayRequests.Remove(monitorId);
         }
 
-        if (_scheduleTimer is null)
+        string? status = null;
+        if (result.Error is { } error)
         {
-            _scheduleTimer = new DispatcherTimer(DispatcherPriority.Background)
+            _context.Log.Error("Power Display parlaklığı uygulanamadı.", error);
+            status = "Ekran parlaklığı değiştirilemedi.";
+            if (monitorId is not null)
             {
-                Interval = TimeSpan.FromMinutes(1)
-            };
-            _scheduleTimer.Tick += async (_, _) => await ApplyScheduledBrightnessAsync();
+                _context.Notify(status);
+                return;
+            }
         }
-        if (!_scheduleTimer.IsEnabled) _scheduleTimer.Start();
-        _ = ApplyScheduledBrightnessAsync();
+        else if (monitorId is not null)
+        {
+            if (result.Failed > 0) status = "Parlaklık değiştirilemedi.";
+        }
+        else if (result.Supported == 0)
+            status = "Parlaklık denetimi desteklenmiyor.";
+        else if (result.Connected > 1 || result.Supported > 1 || result.Failed > 0)
+        {
+            var total = Math.Max(result.Connected, result.Supported);
+            status = $"{result.Applied}/{total} monitöre uygulandı";
+            if (result.Failed > 0) status += $" · {result.Failed} hata";
+            if (total > result.Supported)
+                status += $" · {total - result.Supported} monitörde denetim bulunamadı";
+        }
+
+        // Keep a slider's optimistic value until its own latest write has completed.
+        var monitors = result.Monitors.Select(monitor => _overlayRequests.TryGetValue(monitor.Id, out var pending)
+            ? monitor with { Percent = pending.Value } : monitor).ToArray();
+        overlay.ShowDisplayBrightness(result.Percent ?? 0, "all-displays", status: status, monitors: monitors,
+            onMonitorBrightnessChanged: (id, value) =>
+            {
+                if (!ReferenceEquals(_brightnessWorker, worker) || !worker.IsCurrent(result.Revision)) return;
+                var version = ++_overlayRequestVersion;
+                _overlayRequests[id] = (version, value);
+                worker.Set(id, value, result.Revision, version);
+            });
     }
 
-    private async Task ApplyScheduledBrightnessAsync()
+    private void RefreshSchedule(int? failedTarget = null)
     {
+        _scheduleTimer?.Stop();
         var settings = _context?.Settings;
-        if (!IsActive || _scheduleApplying || settings?.GetBool("brightness-schedule-enabled", false) != true) return;
-        if (!DisplayBrightnessSchedule.TryGetTarget(DateTime.Now,
+        var worker = _brightnessWorker;
+        if (worker is null || settings?.GetBool("brightness-schedule-enabled", false) != true) return;
+        var now = DateTime.Now;
+        if (!DisplayBrightnessSchedule.TryGetPlan(now,
                 settings.GetString("day-start-time", "07:00"), settings.GetInt("day-brightness", 75),
-                settings.GetString("night-start-time", "20:00"), settings.GetInt("night-brightness", 35), out var target))
+                settings.GetString("night-start-time", "20:00"), settings.GetInt("night-brightness", 35),
+                out var target, out var nextChange))
         {
             _context?.Log.Error("Power Display zamanlanmış parlaklığı uygulanmadı: saatler SS:dd biçiminde olmalıdır.");
             return;
         }
-        if (_lastScheduledBrightness == target) return;
 
-        _scheduleApplying = true;
-        try
+        if (!_scheduleApplying && _lastScheduledBrightness != target)
         {
-            var result = await Task.Run(() =>
+            if (failedTarget == target)
             {
-                using var session = DisplayBrightnessSession.Discover();
-                var supported = 0;
-                var applied = 0;
-                var failed = 0;
-                foreach (var monitor in session.Monitors)
-                {
-                    if (!monitor.SupportsBrightness && monitor.VcpBrightness is null) continue;
-                    supported++;
-                    if (session.SetBrightness(monitor.Id, target, out _)) applied++;
-                    else failed++;
-                }
-                return (supported, applied, failed);
-            });
+                var retry = now.AddMinutes(1);
+                if (nextChange is null || retry < nextChange) nextChange = retry;
+            }
+            else
+            {
+                _scheduleApplying = true;
+                worker.Set(null, target);
+            }
+        }
 
-            if (!IsActive) return;
-            if (result.applied > 0 || result.supported == 0) _lastScheduledBrightness = target;
-            if (result.failed > 0)
-                _context?.Log.Error($"Power Display zamanlanmış parlaklığı: {result.applied}/{result.supported} ekran uygulandı; {result.failed} hata.");
-        }
-        catch (Exception exception)
+        if (nextChange is not { } next) return;
+        if (_scheduleTimer is null)
         {
-            _context?.Log.Error("Power Display zamanlanmış parlaklığı uygulanamadı.", exception);
+            _scheduleTimer = new DispatcherTimer(DispatcherPriority.Background);
+            _scheduleTimer.Tick += (_, _) => RefreshSchedule();
         }
-        finally
-        {
-            _scheduleApplying = false;
-        }
+        var elapsedUntilNext = next.ToUniversalTime() - now.ToUniversalTime();
+        _scheduleTimer.Interval = elapsedUntilNext > TimeSpan.Zero ? elapsedUntilNext : next - now;
+        _scheduleTimer.Start();
     }
 
     private void OpenPanel()
@@ -537,7 +453,8 @@ public sealed class DisplayBrightnessModule : ITweakModule
             var featureUi = (_context as IFeatureUiContext)?.FeatureUi
                 ?? throw new InvalidOperationException("React arayüz altyapısı kullanılamıyor.");
             if (_window is null || !_window.IsVisible)
-                _window = new DisplayBrightnessWindow(_context?.Settings, featureUi);
+                _window = new DisplayBrightnessWindow(_context?.Settings, featureUi,
+                    () => _brightnessWorker?.Invalidate(prepare: false));
             else
                 _window.Show();
         }

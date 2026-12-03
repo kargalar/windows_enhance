@@ -1,4 +1,5 @@
 using System.Runtime.InteropServices;
+using System.Text;
 using WinForge.Core;
 
 namespace WinForge.Modules.WindowControl;
@@ -47,6 +48,8 @@ internal static partial class WindowControlNative
     [DllImport("user32.dll")] internal static extern IntPtr MonitorFromPoint(POINT point, uint flags);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] [return: MarshalAs(UnmanagedType.Bool)] internal static extern bool GetMonitorInfo(IntPtr monitor, ref MonitorInfo info);
     [DllImport("user32.dll")] internal static extern IntPtr SendMessageTimeout(IntPtr window, int message, IntPtr wParam, ref MinMaxInfo info, uint flags, uint timeout, out IntPtr result);
+    [DllImport("user32.dll", EntryPoint = "SendMessageTimeoutW", CharSet = CharSet.Unicode)]
+    internal static extern IntPtr ReadWindowTextTimeout(IntPtr window, int message, IntPtr wParam, StringBuilder text, uint flags, uint timeout, out IntPtr result);
     [DllImport("user32.dll")] internal static extern IntPtr GetSystemMenu(IntPtr window, bool revert);
     [DllImport("user32.dll")] internal static extern uint TrackPopupMenu(IntPtr menu, uint flags, int x, int y, int reserved, IntPtr window, IntPtr rectangle);
     [DllImport("user32.dll")] [return: MarshalAs(UnmanagedType.Bool)] internal static extern bool SetLayeredWindowAttributes(IntPtr window, uint color, byte alpha, uint flags);

@@ -8,10 +8,83 @@ using WinForge.Core;
 using WinForge.FileTools.ClipboardHistory;
 using WinForge.History;
 using Clipboard = System.Windows.Clipboard;
+using HistoryStatus = Windows.ApplicationModel.DataTransfer.ClipboardHistoryItemsResultStatus;
 
 internal static class ClipboardHistoryChecks
 {
     internal static void Run(Action<bool, string> check) => RunSta(() => RunOnSta(check));
+
+    internal static void RunWindowsSource(Action<bool, string> check, bool live) => RunSta(() =>
+    {
+        SynchronizationContext.SetSynchronizationContext(new DispatcherSynchronizationContext());
+        var directory = Directory.CreateTempSubdirectory("WinForge-WindowsClipboard-");
+        var path = Path.Combine(directory.FullName, "history.db");
+        var context = new Context(path);
+        if (live)
+        {
+            var window = new Window { Title = "WinForge clipboard history verification", Width = 320, Height = 180, ShowInTaskbar = false };
+            try
+            {
+                window.Show();
+                window.Activate();
+                PumpUntil(() => window.IsActive);
+                var read = new WindowsClipboardHistory(context.Log).ReadAsync();
+                PumpUntil(() => read.IsCompleted);
+                var status = read.GetAwaiter().GetResult().Status;
+                check(status == HistoryStatus.Success, "The foreground WPF window can read Windows clipboard history (" + status + ").");
+            }
+            finally
+            {
+                window.Close();
+                File.Delete(path + ".log");
+                directory.Delete();
+            }
+            return;
+        }
+
+        var copied = false;
+        int reads = 0;
+        var item = new ClipboardHistoryItem(-1, DateTimeOffset.Now.ToUnixTimeMilliseconds(), "Native preview", null, 0, 0);
+        var pending = new TaskCompletionSource<WindowsClipboardResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var next = pending.Task;
+        var module = new ClipboardHistoryModule(path, () => { reads++; return next; });
+        module.Initialize(context);
+        try
+        {
+            module.Activate();
+            var store = new ClipboardHistoryStore(path);
+            store.Add(DateTimeOffset.Now.ToUnixTimeMilliseconds(), "local record", null);
+            context.Open!();
+            var panel = context.Window;
+            PumpUntil(() => panel.State.GetProperty("items").GetArrayLength() == 1);
+            check(reads == 0 && panel.State.GetProperty("source").GetString() == "local", "Opening the panel uses local history without reading Windows clipboard data.");
+            panel.Send("clipboard-history.source", new { source = "windows" });
+            panel.Send("clipboard-history.filter", new { query = "full text", kind = "text" });
+            pending.SetResult(new(HistoryStatus.Success, [new(item, "Native preview and full text", () => copied = true)]));
+            PumpUntil(() => panel.State.GetProperty("items").GetArrayLength() == 1);
+            check(reads == 1 && panel.State.GetProperty("items")[0].GetProperty("id").GetInt64() == -1 &&
+                !panel.State.GetProperty("hasNext").GetBoolean(), "Windows search uses full text and does not append local history pages.");
+            panel.Send("clipboard-history.copy", new { id = -1 });
+            check(copied && !panel.IsVisible && store.List("", "all", 0, 0, "en").Single().Text == "local record",
+                "Selecting a Windows item invokes the Windows copy action without importing history into WinForge.");
+
+            next = Task.FromResult(new WindowsClipboardResult(HistoryStatus.ClipboardHistoryDisabled, []));
+            context.Open!();
+            panel.Send("clipboard-history.source", new { source = "windows" });
+            check(panel.State.GetProperty("sourceNotice").GetString() is { Length: > 0 } &&
+                panel.State.GetProperty("items").GetArrayLength() == 0, "Disabled Windows history produces a source-specific message.");
+            panel.Send("clipboard-history.source", new { source = "local" });
+            PumpUntil(() => panel.State.GetProperty("items").GetArrayLength() == 1);
+            check(panel.State.GetProperty("sourceNotice").GetString() == "", "Switching back to local history clears the Windows message.");
+        }
+        finally
+        {
+            module.Deactivate();
+            File.Delete(path);
+            File.Delete(path + ".log");
+            directory.Delete();
+        }
+    });
 
     internal static void RunShelfStartup(Action<bool, string> check) => RunSta(() =>
     {
@@ -75,6 +148,13 @@ internal static class ClipboardHistoryChecks
         {
             module.Activate();
             check(context.Hotkey == (HotkeyModifiers.Win, (uint)'V'), "The module claims Win+V.");
+            var windows = new WindowsClipboardHistoryModule();
+            windows.Initialize(context);
+            windows.Activate();
+            check(windows.IsActive && context.Hotkey == (HotkeyModifiers.Win | HotkeyModifiers.Alt, (uint)'V'),
+                "Windows history releases Win+V and assigns Win+Alt+V to the archive.");
+            windows.Deactivate();
+            check(!windows.IsActive && context.Hotkey == (HotkeyModifiers.Win, (uint)'V'), "Disabling native mode restores the archive shortcut.");
             const string text = "  İstanbul 📋\r\nBol boşluk  ";
             Clipboard.SetText(text);
             lastOwned = FocusedTextOutput.GetClipboardSequenceNumber();

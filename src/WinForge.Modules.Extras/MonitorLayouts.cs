@@ -29,12 +29,10 @@ internal static class MonitorLayouts
     private static List<Display> Read()
     {
         var list = new List<Display>();
-        for (uint index = 0; ; index++)
+        foreach (var device in DisplayDevices.Enumerate())
         {
-            var device = new Device { Size = Marshal.SizeOf<Device>() };
-            if (!EnumDisplayDevices(null, index, ref device, 0)) break;
             if ((device.Flags & 8) != 0) continue; // mirroring driver
-            var mode = NewMode(); var active = (device.Flags & 1) != 0;
+            var mode = NewMode(); var active = DisplayDevices.IsActive(device.Flags);
             if (!EnumDisplaySettings(device.Name, active ? -1 : -2, mode)) continue;
             list.Add(new(device.Name, active, (device.Flags & 4) != 0, mode));
         }
@@ -112,17 +110,6 @@ internal static class MonitorLayouts
         Set(before, Read());
         _previous = null; Generation++; var changed = _changed; _changed = null; changed?.Invoke();
     }
-    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
-    private struct Device
-    {
-        public int Size;
-        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string Name;
-        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string Description;
-        public uint Flags;
-        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string Id;
-        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string Key;
-    }
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern bool EnumDisplayDevices(string? name, uint index, ref Device device, uint flags);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern bool EnumDisplaySettings(string name, int mode, [In, Out] byte[] data);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int ChangeDisplaySettingsEx(string? name, byte[]? mode, IntPtr window, uint flags, IntPtr parameter);
 }

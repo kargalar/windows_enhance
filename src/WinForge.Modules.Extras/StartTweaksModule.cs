@@ -5,6 +5,7 @@ namespace WinForge.Modules.Extras;
 public sealed class StartTweaksModule : IModuleComponent
 {
     private const string Advanced = @"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced";
+    private const string BackupKey = @"Software\WinForge\StartSettings\Original\Start";
 
     private IModuleContext? _context;
     private RegSnapshot[] _originals = Array.Empty<RegSnapshot>();
@@ -48,9 +49,9 @@ public sealed class StartTweaksModule : IModuleComponent
     {
         _originals = new[]
         {
-            new RegSnapshot(Advanced, "Start_IrisRecommendations"),
-            new RegSnapshot(Advanced, "Start_NotifyNewApps"),
-            new RegSnapshot(Advanced, "Start_TrackDocs")
+            new RegSnapshot(Advanced, "Start_IrisRecommendations", BackupKey),
+            new RegSnapshot(Advanced, "Start_NotifyNewApps", BackupKey),
+            new RegSnapshot(Advanced, "Start_TrackDocs", BackupKey)
         };
 
         IsActive = true;

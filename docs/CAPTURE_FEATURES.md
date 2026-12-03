@@ -14,6 +14,8 @@ Yeni kurulumda üçü de kapalıdır. Geçmiş görüntülemek veya eski kayıtl
 İngilizce dikte, ayarlardaki konuşma dilini kullanır ve **Large** modeliyle çevrimdışı çeviri yapar.
 Kısayolu **Sesle Yazma → Ses girişi** bölümünden değiştirebilir veya boş bırakarak kapatabilirsiniz.
 Large modelini **Dil ve model → Modelleri yönet** bölümünden ekleyebilirsiniz.
+Aynı cümlede Türkçe ve İngilizce kelimeler kullanıyorsanız **Dil ve model → Dil** listesinden
+**Türkçe + İngilizce** seçeneğini seçin ve normal dikte kısayolunu kullanın.
 
 Whisper, konuşma sürerken kısa ses parçalarını çözümler ve metni kaydın başındaki düzenlenebilir
 alana yapıştırır. Kayıt durduğunda kalan metin tek seferde yapıştırılır. Pano son yapıştırılan

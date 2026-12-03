@@ -1,5 +1,6 @@
 using Microsoft.Win32;
 using System.Net.NetworkInformation;
+using System.Windows.Media.Imaging;
 using System.Windows.Threading;
 using WinForge.Core;
 using WinForge.History;
@@ -50,7 +51,7 @@ public sealed partial class RecallModule : CaptureModuleBase, ISettingChangePrep
             }
             catch (Exception error) { Report(error); }
         } },
-        new() { Key = "capture-screens", Label = "Ekran görüntülerini kaydet", Default = true, Description = "Kapalıyken uygulama, web sitesi, klasör ve internet kullanımı takibi devam eder." },
+        new() { Key = "capture-screens", Label = "Ekran görüntülerini kaydet", Default = true, Description = "Tam ekran uygulama öndeyken otomatik ekran kaydı ve OCR kuyruğu duraklar. Kullanım takibi devam eder." },
         new() { Key = "track-network", Label = "İnternet kullanım miktarını kaydet", Default = true, Description = "Bilgisayar genelinde günlük indirme/yükleme miktarını ölçer. Yerel ağ ve VPN trafiği dahil olabilir; uygulama veya site başına veri miktarı ölçülmez. Boştayken devam eder; duraklatma, kilit ve uykuda durur." },
         new() { Key = "interval", Label = "Kayıt aralığı (saniye)", Kind = SettingKind.Number, Min = 1, Max = 3600, Default = 60 },
         new() { Key = "idle-seconds", Label = "Boşta kalınca dur (saniye)", Kind = SettingKind.Number, Min = 10, Max = 3600, Default = 60 },
@@ -250,7 +251,8 @@ public sealed partial class RecallModule : CaptureModuleBase, ISettingChangePrep
             var identity = foreground.Window + "|" + foreground.Title;
             var elapsed = tick - lastCapture;
             var interval = Math.Clamp(Context.Settings.GetInt("interval", 60), 1, 3600) * 1000L;
-            if (elapsed < Math.Min(2000, interval) || (identity == previous && elapsed < interval)) return;
+            if (elapsed < Math.Min(2000, interval) || (identity == previous && elapsed < interval) ||
+                FullscreenActivity.IsFullscreen(foreground.Window)) return;
             busy = true;
             var monitor = Context.Settings.GetString("monitor", "cursor");
             var webp = Context.Settings.GetString("image-format", "webp") == "webp";
@@ -261,18 +263,23 @@ public sealed partial class RecallModule : CaptureModuleBase, ISettingChangePrep
             {
                 if (!CaptureServices.HasSpace(currentStore.DirectoryPath)) return CaptureResult.LowDiskSpace;
                 token.ThrowIfCancellationRequested();
-                if (paused || locked || suspended || !CaptureServices.IsDefaultInputDesktop || Native.GetForegroundWindow() != foreground.Window)
+                if (paused || locked || suspended || !CaptureServices.IsDefaultInputDesktop ||
+                    Native.GetForegroundWindow() != foreground.Window || FullscreenActivity.IsFullscreen(foreground.Window))
                     return CaptureResult.Skipped;
                 var area = CaptureServices.Monitor(monitor);
                 Native.GetCursorPos(out var cursor);
                 var cursorMetadata = cursor.X >= area.X && cursor.X < area.X + area.Width && cursor.Y >= area.Y && cursor.Y < area.Y + area.Height
                     ? System.Text.Json.JsonSerializer.Serialize(new { cursorX = cursor.X - area.X, cursorY = cursor.Y - area.Y }) : "";
-                var image = CaptureServices.Capture(area);
+                BitmapSource image;
+                using (PerformanceTrace.Measure("history.capture.desktop"))
+                    image = CaptureServices.Capture(area);
                 lock (recordingGate)
                 {
                     token.ThrowIfCancellationRequested();
-                    if (paused || locked || suspended) return CaptureResult.Skipped;
-                    var media = CaptureServices.Save(currentStore, image, webp, quality);
+                    if (paused || locked || suspended || FullscreenActivity.IsForegroundFullscreen()) return CaptureResult.Skipped;
+                    string media;
+                    using (PerformanceTrace.Measure("history.capture.encode"))
+                        media = CaptureServices.Save(currentStore, image, webp, quality);
                     var icon = "";
                     try
                     {
@@ -379,22 +386,35 @@ public sealed partial class RecallModule : CaptureModuleBase, ISettingChangePrep
         {
             try
             {
-                foreach (var row in currentStore.PendingOcr())
-                {
-                    token.ThrowIfCancellationRequested();
-                    try
-                    {
-                        var text = await OcrRecognitionService.RecognizeAsync(CaptureServices.Load(currentStore.ResolveMedia(row.Media)), token);
-                        token.ThrowIfCancellationRequested(); currentStore.CompleteOcr(row.Id, text);
-                    }
-                    catch (OperationCanceledException) { throw; }
-                    catch (Exception error) { currentStore.CompleteOcr(row.Id, "", true); Context.Log.Error("PC geçmişi OCR", error); }
-                    await Task.Delay(250, token);
-                }
+                if (!FullscreenActivity.IsForegroundFullscreen())
+                    await ProcessOcrBatchAsync(currentStore, token);
             }
             catch (OperationCanceledException) { throw; }
             catch (Exception error) { Context.Log.Error("OCR kuyruğu yeniden denenecek", error); }
             await Task.Delay(1000, token);
+        }
+    }
+
+    private async Task ProcessOcrBatchAsync(HistoryStore currentStore, CancellationToken token)
+    {
+        foreach (var row in currentStore.PendingOcr())
+        {
+            token.ThrowIfCancellationRequested();
+            if (FullscreenActivity.IsForegroundFullscreen()) return;
+            try
+            {
+                string text;
+                using (PerformanceTrace.Measure("history.ocr"))
+                {
+                    var image = CaptureServices.Load(currentStore.ResolveMedia(row.Media));
+                    text = await OcrRecognitionService.RecognizeAsync(image, token);
+                }
+                token.ThrowIfCancellationRequested();
+                currentStore.CompleteOcr(row.Id, text);
+            }
+            catch (OperationCanceledException) { throw; }
+            catch (Exception error) { currentStore.CompleteOcr(row.Id, "", true); Context.Log.Error("PC geçmişi OCR", error); }
+            await Task.Delay(250, token);
         }
     }
     public override IEnumerable<QuickAction> GetQuickActions(string query) => base.GetQuickActions(query).Append(new(Id + ".pause", "PC geçmişini duraklat / sürdür", "recall kayıt", TogglePause));

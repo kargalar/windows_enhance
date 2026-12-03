@@ -47,6 +47,7 @@ namespace winforge::shell {
 using XamlValue = winrt::Windows::Foundation::IInspectable;
 }
 #include "TaskbarDockAnimation.h"
+#include "TaskbarNetworkSpeed.h"
 namespace winforge::shell {
 struct PropertyOverride {
     XamlValue value{nullptr};
@@ -65,6 +66,7 @@ struct Node {
     Panel quotaHost{nullptr};
     StackPanel quotaText{nullptr};
     std::wstring quotaContent;
+    std::unique_ptr<TaskbarNetworkSpeed> networkSpeed;
     std::unique_ptr<ExplorerCommandBarState> explorer;
     InstanceHandle handle{};
     InstanceHandle parent{};
@@ -92,9 +94,11 @@ struct SnapshotNode {
     std::wstring text;
     std::wstring fill;
     Rect screenBounds{};
+    HWND taskbarWindow{};
     double hostHeight{};
     bool dockAnimation{};
     double dockScale{1.0};
+    bool operator==(SnapshotNode const&) const = default;
 };
 
 class Tap;
@@ -105,6 +109,8 @@ struct UiContext {
     LONG revision{-1};
     std::map<InstanceHandle, Node> nodes;
     JsonObject configuration{nullptr};
+    JsonObject networkSpeed{nullptr};
+    LONG networkSpeedRevision{};
 };
 
 class Tap : public implements<Tap, IObjectWithSite, IVisualTreeServiceCallback2> {
@@ -228,6 +234,7 @@ class Tap : public implements<Tap, IObjectWithSite, IVisualTreeServiceCallback2>
     void Restore(Node& node) noexcept {
         try {
             RemoveQuota(node);
+            node.networkSpeed.reset();
             if (node.explorer) {
                 com_ptr<::IInspectable> instance;
                 // Closed tabs may already have released their diagnostics handle.
@@ -629,11 +636,17 @@ class Tap : public implements<Tap, IObjectWithSite, IVisualTreeServiceCallback2>
 
     void WriteSnapshot() {
         std::lock_guard serializationLock(snapshotMutex_);
+        std::map<InstanceHandle, SnapshotNode> snapshot;
+        {
+            std::lock_guard lock(mutex_);
+            snapshot = snapshot_;
+        }
+        // JSON construction can be costly. Explorer's XAML threads also take
+        // mutex_ during visual tree updates and must stay free to process input.
         JsonArray array;
         std::size_t serializedCharacters = 2;
         {
-            std::lock_guard lock(mutex_);
-            for (auto const& [handle, entry] : snapshot_) {
+            for (auto const& [handle, entry] : snapshot) {
                 JsonObject node;
                 node.SetNamedValue(L"handle", JsonValue::CreateNumberValue(static_cast<double>(handle)));
                 node.SetNamedValue(L"parent", JsonValue::CreateNumberValue(static_cast<double>(entry.parent)));
@@ -660,9 +673,33 @@ class Tap : public implements<Tap, IObjectWithSite, IVisualTreeServiceCallback2>
                 array.Append(node);
                 if (array.Size() >= 4096) break;
             }
-            session_.Get()->elements = static_cast<LONG>(snapshot_.size());
+            session_.Get()->elements = static_cast<LONG>(snapshot.size());
         }
         session_.Snapshot(std::wstring(array.Stringify()));
+    }
+
+    std::set<HWND> MissingSecondaryTaskbars() {
+        std::set<HWND> missing;
+        for (HWND window{}; (window = FindWindowExW(nullptr, window, L"Shell_SecondaryTrayWnd", nullptr));) {
+            DWORD process{};
+            GetWindowThreadProcessId(window, &process);
+            if (process == GetCurrentProcessId() &&
+                FindWindowExW(window, nullptr, L"Windows.UI.Composition.DesktopWindowContentBridge", nullptr))
+                missing.insert(window);
+        }
+        if (missing.empty()) return missing;
+        std::lock_guard lock(mutex_);
+        bool tracksTaskbar = false;
+        for (auto const& [handle, entry] : snapshot_) {
+            (void)handle;
+            if (entry.taskbarWindow) {
+                tracksTaskbar = true;
+                missing.erase(entry.taskbarWindow);
+            }
+        }
+        // Explorer's WinUI command bar diagnostics don't expose the taskbar.
+        if (!tracksTaskbar) missing.clear();
+        return missing;
     }
 
 public:
@@ -689,14 +726,39 @@ public:
                 try {
                     init_apartment(apartment_type::multi_threaded);
                     check_hresult(self->service_->AdviseVisualTreeChange(self.get()));
+                    bool subscribed = true;
+                    std::set<HWND> missingTaskbars;
+                    auto nextCheck = GetTickCount64() + 1000;
+                    ULONGLONG retryAt{};
                     while (self->session_.Alive()) {
+                        auto now = GetTickCount64();
+                        if (now >= nextCheck) {
+                            nextCheck = now + 1000;
+                            auto missing = self->MissingSecondaryTaskbars();
+                            if (missing != missingTaskbars) {
+                                missingTaskbars = std::move(missing);
+                                retryAt = now + 1000;
+                            } else if (subscribed && !missingTaskbars.empty() && now >= retryAt) {
+                                // A newly created XAML island can be absent from
+                                // the live notifications. Request a fresh enumeration
+                                // without replacing the session or its active rules.
+                                if (SUCCEEDED(self->service_->UnadviseVisualTreeChange(self.get()))) {
+                                    subscribed = false;
+                                    std::lock_guard lock(self->mutex_);
+                                    self->ignoredHandles_.clear();
+                                }
+                                retryAt = now + 10000;
+                            }
+                            if (!subscribed)
+                                subscribed = SUCCEEDED(self->service_->AdviseVisualTreeChange(self.get()));
+                        }
                         if (self->snapshotDirty_.exchange(false, std::memory_order_acq_rel)) {
                             self->WriteSnapshot();
                         }
                         Sleep(PollMilliseconds);
                     }
                     { std::lock_guard lifetimeLock(self->lifetime_); self->stopped_ = true; }
-                    if (FAILED(self->service_->UnadviseVisualTreeChange(self.get()))) self->RecordError();
+                    if (subscribed && FAILED(self->service_->UnadviseVisualTreeChange(self.get()))) self->RecordError();
                     std::vector<HWND> windows;
                     { std::lock_guard lock(self->mutex_);
                         for (auto const& [thread, context] : self->contexts_) { (void)thread; windows.push_back(context->window); }
@@ -735,10 +797,9 @@ public:
                     (void)thread;
                     PostMessageW(context->window, WM_APP + 1, static_cast<WPARAM>(element.Handle), 0);
                 }
-                snapshot_.erase(element.Handle);
+                if (snapshot_.erase(element.Handle)) snapshotDirty_.store(true, std::memory_order_release);
                 rootWindows_.erase(element.Handle);
                 ignoredHandles_.erase(element.Handle);
-                snapshotDirty_.store(true, std::memory_order_release);
             } else {
                 std::wstring_view typeView = element.Type ? element.Type : L"";
                 {
@@ -821,7 +882,7 @@ public:
         if (host && IsExcludedRootWindow(host)) {
             std::lock_guard lock(mutex_);
             ignoredHandles_.insert(handle);
-            snapshot_.erase(handle);
+            if (snapshot_.erase(handle)) snapshotDirty_.store(true, std::memory_order_release);
             return;
         }
         auto [iterator, inserted] = context.nodes.try_emplace(handle, std::move(node));
@@ -842,9 +903,7 @@ public:
                 if (std::wstring(p.PropertyName) == L"Visibility") entry.visibility = p.Value;
                 if (std::wstring(p.PropertyName) == L"ActualHeight") entry.height = wcstod(p.Value, nullptr);
             }
-            std::lock_guard lock(mutex_);
-            snapshot_[node.handle] = std::move(entry);
-            snapshotDirty_.store(true, std::memory_order_release);
+            StoreSnapshot(node.handle, std::move(entry));
             return;
         }
         auto element = node.element.get();
@@ -858,6 +917,7 @@ public:
         entry.width = element.ActualWidth();
         entry.height = element.ActualHeight();
         auto host = HostWindow(node);
+        if (host && node.type == L"Taskbar.TaskbarFrame") entry.taskbarWindow = GetAncestor(host, GA_ROOT);
         RECT hostBounds{};
         if (host && GetWindowRect(host, &hostBounds)) {
             entry.hostHeight = hostBounds.bottom - hostBounds.top;
@@ -882,8 +942,16 @@ public:
                 entry.fill = value;
             }
         }
+        StoreSnapshot(node.handle, std::move(entry));
+    }
+
+    void StoreSnapshot(InstanceHandle handle, SnapshotNode entry) {
         std::lock_guard lock(mutex_);
-        snapshot_[node.handle] = std::move(entry);
+        auto [iterator, inserted] = snapshot_.try_emplace(handle, std::move(entry));
+        if (!inserted) {
+            if (iterator->second == entry) return;
+            iterator->second = std::move(entry);
+        }
         snapshotDirty_.store(true, std::memory_order_release);
     }
 
@@ -915,6 +983,8 @@ public:
                 for (auto& [handle, node] : context.nodes) { (void)handle; Restore(node); }
                 context.configuration = nullptr;
                 context.revision = -1;
+                context.networkSpeed = nullptr;
+                context.networkSpeedRevision = 0;
                 return;
             }
             if (revision != context.revision) {
@@ -924,6 +994,9 @@ public:
                 for (auto& [handle, node] : context.nodes) { (void)handle; Apply(context, node); }
                 InterlockedExchange(&session_.Get()->appliedRevision, revision);
             }
+            std::wstring networkSpeed;
+            if (session_.ReadNetworkSpeed(networkSpeed, context.networkSpeedRevision))
+                context.networkSpeed = networkSpeed.empty() ? nullptr : JsonObject::Parse(networkSpeed);
             bool hideExplorer = false;
             for (auto const& [handle, node] : context.nodes) {
                 (void)handle;
@@ -942,8 +1015,15 @@ public:
                 }, reinterpret_cast<LPARAM>(&context));
                 for (auto& [window, layout] : context.explorerLayouts) { (void)window; layout->Update(); }
             }
-            for (auto const& [handle, node] : context.nodes) {
+            for (auto& [handle, node] : context.nodes) {
                 (void)handle;
+                if (node.name == L"SystemTrayFrameGrid") {
+                    if (!context.networkSpeed) node.networkSpeed.reset();
+                    else if (auto host = node.element.get().try_as<StackPanel>()) {
+                        if (!node.networkSpeed) node.networkSpeed = std::make_unique<TaskbarNetworkSpeed>(host);
+                        node.networkSpeed->Update(context.networkSpeed, context.networkSpeedRevision);
+                    }
+                }
                 if (node.geometry && !node.geometry->Refresh())
                     RecordError(HRESULT_FROM_WIN32(GetLastError()), node.geometry->DescribeDiagnostic());
                 // Explorer refreshes the fixed icon column and panel width

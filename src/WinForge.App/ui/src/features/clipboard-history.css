@@ -202,6 +202,10 @@
   background: var(--history-field);
 }
 
+.clipboard-history-sources {
+  grid-template-columns: repeat(2, 1fr);
+}
+
 .clipboard-history-filters button {
   min-height: 26px;
   padding: 3px 10px;

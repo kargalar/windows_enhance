@@ -18,6 +18,7 @@ internal sealed record ContextMenuRule(string Id, string Name = "", bool Visible
 
 internal static class ContextMenuCatalog
 {
+    internal const string DesktopShortcutId = "prepared:desktop-shortcut";
     internal static readonly string[] Contexts = ["file", "folder", "background", "desktop", "drive", "shortcut", "application", "virtual"];
     internal static bool VisibleIn(ContextMenuRule rule, string scope) => rule.Contexts?.GetValueOrDefault(scope,
         scope is "shortcut" or "application" ? rule.Contexts.GetValueOrDefault("file", rule.Visible) : rule.Visible) ?? rule.Visible;
@@ -59,7 +60,7 @@ internal static class ContextMenuCatalog
             ("delete", "Sil", "shell32.dll,131"), ("rename", "Yeniden adlandır", ""), ("refresh", "Yenile", ""),
             ("copy-path", "Yol olarak kopyala", "")
         }) entries["builtin:" + id] = new("builtin:" + id, name, "Windows komutu", "builtin:" + id, icon);
-        entries["prepared:desktop-shortcut"] = new("prepared:desktop-shortcut", "Masaüstü kısayolu oluştur", "Hazır eylem", Normalize("Masaüstü kısayolu oluştur"), "shell32.dll,167");
+        entries[DesktopShortcutId] = new(DesktopShortcutId, "Kısayolu masaüstüne gönder", "Hazır eylem", DesktopShortcutId, "shell32.dll,167");
         entries["prepared:toggle-hidden"] = new("prepared:toggle-hidden", "Dosyayı / kısayolu gizle veya göster", "Hazır eylem", Normalize("Dosyayı / kısayolu gizle veya göster"), "shell32.dll,3");
         entries["prepared:folder-icon"] = new("prepared:folder-icon", "Klasör simgesini değiştir", "Hazır eylem", Normalize("Klasör simgesini değiştir"), "shell32.dll,3");
         entries["prepared:hidden-items"] = new("prepared:hidden-items", "Gizli öğeleri göster / gizle", "Hazır eylem", Normalize("Gizli öğeleri göster / gizle"), "shell32.dll,3");
@@ -112,6 +113,8 @@ internal static class ContextMenuCatalog
             var canonical = row?.GetValue("canonical") as string;
             if (string.IsNullOrEmpty(canonical)) canonical = entries.Values.FirstOrDefault(entry => entry.Id.StartsWith("prepared:") && entry.Match == match)?.Id;
             var key = !string.IsNullOrEmpty(canonical) ? canonical : "menu:" + match;
+            // Keep the built-in title even when the live catalog contains the previous title.
+            if (key == DesktopShortcutId) continue;
             entries[key] = new(key, name, "Gerçek menü öğesi", canonical ?? match, row?.GetValue("icon") as string ?? "");
         }
         var builtins = entries.Values.Where(e => e.Id.StartsWith("builtin:")).ToArray();

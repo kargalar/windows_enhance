@@ -5,7 +5,7 @@ using WinForge.Core;
 
 namespace WinForge.Modules.Extras;
 
-public sealed record ShortcutActionRule(string Id, string Name, bool Enabled, string Shortcut, string Action, string Value = "", string Arguments = "");
+public sealed record ShortcutActionRule(string Id, string Name, bool Enabled, string Shortcut, string Action, string Value = "", string Arguments = "", bool UseWindows = false);
 
 public abstract class ShortcutActionModule : ITweakModule, IModulePanel
 {
@@ -30,7 +30,8 @@ public abstract class ShortcutActionModule : ITweakModule, IModulePanel
         "monitor-shortcuts" => "Monitör düzenlerini kaydedin; kısayolla ekranları etkinleştirin ve düzenler arasında geçin. Harici program gerekmez.",
         "media-shortcuts" => "Oynat/duraklat, parça geçişi ve ses için klavye veya fare kısayolları atayın.",
         "window-shortcuts" => "Etkin pencereyi kapatma, küçültme ve büyütme kısayollarını belirleyin.",
-        "system-shortcuts" => "Bilgisayarı kapatmak veya yeniden başlatmak için kendi klavye veya fare kısayollarınızı atayın.",
+        "system-shortcuts" => "Görev Yöneticisi, Komut İstemi, kapatma ve yeniden başlatma için kısayollar atayın.",
+        "windows-shell-shortcuts" => "Windows kabuğu program, klasör ve sistem kısayollarını WinForge kapalıyken de çalıştırır.",
         "desktop-shortcuts" => "Sanal masaüstleri arasında klavye veya fare kısayollarıyla geçin.",
         "text-shortcuts" => "Kısayolla metin yazdırın veya kısaltmaları boşlukla genişletin. Metinler bu Windows hesabına bağlı şifreleme ile saklanır; panoya kopyalanmaz.",
         "combination-translator" => "Sabit atanmış bir kombinasyonu başka kombinasyona çevirin: örneğin Ctrl+D → Alt+W.",
@@ -50,7 +51,10 @@ public abstract class ShortcutActionModule : ITweakModule, IModulePanel
     }
     private static void SetCapture(bool value)
     {
-        _capturing = value; CaptureTimer.Stop(); if (value) CaptureTimer.Start();
+        CaptureTimer.Stop();
+        if (value) CaptureTimer.Start();
+        if (_capturing == value) return;
+        _capturing = value;
         CaptureChanged?.Invoke();
     }
     public void Initialize(IModuleContext context)
@@ -58,14 +62,16 @@ public abstract class ShortcutActionModule : ITweakModule, IModulePanel
         Context = context;
         if (Id == "monitor-shortcuts") MonitorLayouts.ErrorHandler = ex => context.Notify("Ekran düzeni geri alınamadı: " + ex.Message);
         _rules = JsonSerializer.Deserialize<List<ShortcutActionRule>>(context.Settings.GetString("rules", "null"), Json) ?? Defaults.ToList();
-        var defaultRuleId = Id switch
+        string[] defaultRuleIds = Id switch
         {
-            "media-shortcuts" => "mouse-volume-down-5",
-            "program-shortcuts" => "mouse-downloads",
-            _ => null
+            "media-shortcuts" => ["mouse-volume-down-5"],
+            "program-shortcuts" => ["mouse-downloads"],
+            "system-shortcuts" => ["task-manager", "command-prompt"],
+            _ => []
         };
-        if (defaultRuleId is not null && !context.Settings.GetBool(defaultRuleId + "-added"))
+        foreach (var defaultRuleId in defaultRuleIds)
         {
+            if (context.Settings.GetBool(defaultRuleId + "-added")) continue;
             var shortcut = Defaults.First(r => r.Id == defaultRuleId);
             if (_rules.Count < 64 && !_rules.Any(r => r.Id == shortcut.Id))
                 _rules.Add(shortcut with { Enabled = !_rules.Any(r => r.Enabled && ActionShortcut.Parse(r.Shortcut) == ActionShortcut.Parse(shortcut.Shortcut)) });
@@ -87,27 +93,33 @@ public abstract class ShortcutActionModule : ITweakModule, IModulePanel
         actions = Actions.Select(a => new { id = a.Key, name = a.Value }),
         rules = _rules.Select(r => new { r.Id, r.Name, r.Enabled, r.Shortcut, r.Action,
             value = Id == "monitor-shortcuts" ? "" : Id == "text-shortcuts" && r.Value.Length > 0 ? ShortcutSecret.Unprotect(r.Value) : r.Value,
-            r.Arguments, hasSecret = Id == "text-shortcuts" && r.Value.Length > 0 }),
+            r.Arguments, r.UseWindows, hasSecret = Id == "text-shortcuts" && r.Value.Length > 0 }),
         pendingDisplay = Id == "monitor-shortcuts" && MonitorLayouts.Pending
     };
     public void Activate() { IsActive = true; try { Bind(); } catch { Deactivate(); throw; } }
-    public void Deactivate() { IsActive = false; CancelPending(); Clear(); if (Id == "monitor-shortcuts") MonitorLayouts.Revert(); }
+    public virtual void Deactivate() { IsActive = false; CancelPending(); Clear(); if (Id == "monitor-shortcuts") MonitorLayouts.Revert(); }
+    public virtual void Shutdown() => Deactivate();
     public void Apply() { CancelPending(); Clear(); Bind(); }
     private void CancelPending() { _cancel.Cancel(); _cancel.Dispose(); _cancel = new(); }
     protected virtual void Clear() { foreach (var b in _bindings) b.Dispose(); _bindings.Clear(); }
     protected virtual void Bind()
     {
-        if (!IsActive || _capturing) return;
+        if (!IsActive) return;
         try
         {
             foreach (var r in _rules.Where(r => r.Enabled && r.Action != "text-expand"))
             {
-                var shortcut = ActionShortcut.Parse(r.Shortcut);
-                Action callback = () => Trigger(r);
-                _bindings.Add(shortcut.Mouse.Length > 0 ? ActionMouseBindings.Register(shortcut, callback) : Context.Hotkeys.Register(shortcut.Modifiers, (uint)shortcut.Key, callback, r.Name));
+                if (BindShortcut(r, () => Trigger(r)) is { } binding) _bindings.Add(binding);
             }
         }
         catch { Clear(); throw; }
+    }
+    protected virtual IDisposable? BindShortcut(ShortcutActionRule rule, Action callback)
+    {
+        if (_capturing) return null;
+        var shortcut = ActionShortcut.Parse(rule.Shortcut);
+        return shortcut.Mouse.Length > 0 ? ActionMouseBindings.Register(shortcut, callback)
+            : Context.Hotkeys.Register(shortcut.Modifiers, (uint)shortcut.Key, callback, rule.Name);
     }
     private async void Trigger(ShortcutActionRule rule)
     {
@@ -299,9 +311,11 @@ public abstract class ShortcutActionModule : ITweakModule, IModulePanel
             if (r.Action is "volume-up" or "volume-down" or "volume-down-5") _ = VolumeStep(r);
             if (r.Action == "translate") ValidateTranslation(r);
             if (r.Action == "profile") MonitorLayouts.Validate(r.Value);
+            ValidateRule(r);
         }
     }
     protected virtual void ValidateTranslation(ShortcutActionRule rule) { }
+    protected virtual void ValidateRule(ShortcutActionRule rule) { }
     [System.Runtime.InteropServices.DllImport("user32.dll")] private static extern bool ShowWindow(IntPtr window, int command);
     [System.Runtime.InteropServices.DllImport("user32.dll")] private static extern bool IsZoomed(IntPtr window);
 }
@@ -322,6 +336,8 @@ public sealed class WindowShortcutsModule : ShortcutActionModule
 }
 public sealed class SystemShortcutsModule : ShortcutActionModule
 {
+    private const string TaskManagerName = "Görev Yöneticisi’ni aç";
+    private const string CommandPromptName = "Komut İstemi’ni aç";
     private readonly Action<ProcessStartInfo> _start;
     public SystemShortcutsModule() : this(info => { using var process = Process.Start(info); }) { }
     internal SystemShortcutsModule(Action<ProcessStartInfo> start) => _start = start;
@@ -330,14 +346,23 @@ public sealed class SystemShortcutsModule : ShortcutActionModule
     protected override IReadOnlyDictionary<string, string> Actions => new Dictionary<string, string>
     {
         ["shutdown"] = "Bilgisayarı kapat",
-        ["restart"] = "Bilgisayarı yeniden başlat"
+        ["restart"] = "Bilgisayarı yeniden başlat",
+        ["task-manager"] = TaskManagerName,
+        ["command-prompt"] = CommandPromptName
     };
     protected override IEnumerable<ShortcutActionRule> Defaults =>
     [
         new("shutdown", "Bilgisayarı kapat", false, "Ctrl+Alt+End", "shutdown"),
-        new("restart", "Bilgisayarı yeniden başlat", false, "Ctrl+Alt+Home", "restart")
+        new("restart", "Bilgisayarı yeniden başlat", false, "Ctrl+Alt+Home", "restart"),
+        new("task-manager", TaskManagerName, true, "Ctrl+Esc", "task-manager"),
+        new("command-prompt", CommandPromptName, true, "Alt+Esc", "command-prompt")
     ];
-    protected override void Execute(ShortcutActionRule rule) => _start(CreatePowerInfo(rule.Action));
+    protected override void Execute(ShortcutActionRule rule) => _start(rule.Action switch
+    {
+        "task-manager" => new(System.IO.Path.Combine(Environment.SystemDirectory, "Taskmgr.exe")) { UseShellExecute = true },
+        "command-prompt" => new(System.IO.Path.Combine(Environment.SystemDirectory, "cmd.exe")) { UseShellExecute = true },
+        _ => CreatePowerInfo(rule.Action)
+    });
     internal static ProcessStartInfo CreatePowerInfo(string action)
     {
         var flag = action switch
@@ -387,6 +412,48 @@ public sealed class ProgramShortcutsModule : ShortcutActionModule
     public override string Name => "Program Açma Kısayolları";
     protected override IReadOnlyDictionary<string, string> Actions => new Dictionary<string, string> { ["launch"] = "Program / dosya / klasör aç", ["explorer"] = "Gezgin’de klasör aç", ["downloads"] = "İndirilenler klasörünü aç" };
     protected override IEnumerable<ShortcutActionRule> Defaults => [new("mouse-downloads", "Mouse XButton2 · İndirilenler klasörünü aç", true, "MouseX2", "downloads")];
+}
+
+public sealed class WindowsShellShortcutsModule : ShortcutActionModule
+{
+    private readonly ProgramShellLinks _links;
+
+    public WindowsShellShortcutsModule() : this(new ProgramShellLinks()) { }
+    internal WindowsShellShortcutsModule(ProgramShellLinks links) => _links = links;
+
+    public override string Id => "windows-shell-shortcuts";
+    public override string Name => "Windows Kabuk Kısayolları";
+    protected override IReadOnlyDictionary<string, string> Actions { get; } = new Dictionary<string, string>
+    {
+        ["launch"] = "Program / dosya / klasör aç", ["explorer"] = "Gezgin’de klasör aç", ["downloads"] = "İndirilenler klasörünü aç",
+        ["task-manager"] = "Görev Yöneticisi’ni aç", ["command-prompt"] = "Komut İstemi’ni aç",
+        ["shutdown"] = "Bilgisayarı kapat", ["restart"] = "Bilgisayarı yeniden başlat"
+    };
+
+    protected override void ValidateRule(ShortcutActionRule rule)
+    {
+        if (rule.Enabled) _ = ProgramShellLinks.CreateEntry(rule);
+    }
+
+    protected override IDisposable? BindShortcut(ShortcutActionRule rule, Action callback)
+    {
+        var shortcut = ActionShortcut.Parse(rule.Shortcut);
+        return Context.Hotkeys.Reserve(shortcut.Modifiers, (uint)shortcut.Key, rule.Name);
+    }
+
+    protected override void Bind()
+    {
+        base.Bind();
+        if (IsActive) _links.Sync(Rules.Where(rule => rule.Enabled));
+    }
+
+    public override void Deactivate()
+    {
+        _links.Sync([]);
+        base.Deactivate();
+    }
+
+    public override void Shutdown() => base.Deactivate();
 }
 public sealed class MonitorShortcutsModule : ShortcutActionModule
 {

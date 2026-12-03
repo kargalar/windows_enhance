@@ -97,10 +97,20 @@ public sealed class SelectionTranslationModule : ITweakModule
         _selectionTimer.Tick += (_, _) =>
         {
             var down = (GetAsyncKeyState(1) & 0x8000) != 0;
+            if (down == _mouseDown && (!_mouseDown || _suppressSelection)) return;
             var overlayActive = SelectionTranslationGuard.IsOverlayActive;
-            GetCursorPos(out var point);
             if (down && !_mouseDown)
             {
+                _mouseDown = true;
+                if (FullscreenActivity.IsForegroundFullscreen())
+                {
+                    _suppressSelection = true;
+                    _mouseDownWindow = IntPtr.Zero;
+                    _lastClick = 0;
+                    if (!_fromShortcut) _operation?.Cancel();
+                    return;
+                }
+                GetCursorPos(out var point);
                 _mouseStart = point;
                 _mouseDownWindow = RootWindowAt(point);
                 _suppressSelection = overlayActive;
@@ -122,9 +132,11 @@ public sealed class SelectionTranslationModule : ITweakModule
             }
             if (!down && _mouseDown)
             {
+                GetCursorPos(out var point);
                 var movedOrDoubleClicked = Math.Abs(point.X - _mouseStart.X) > 5 || Math.Abs(point.Y - _mouseStart.Y) > 5 || _doubleClick;
                 var foreground = GetForegroundWindow();
-                if (ShouldTriggerAutoSelection(_suppressSelection, overlayActive, _mouseDownWindow, foreground, movedOrDoubleClicked))
+                if (ShouldTriggerAutoSelection(_suppressSelection, overlayActive, _mouseDownWindow, foreground, movedOrDoubleClicked) &&
+                    !FullscreenActivity.IsFullscreen(foreground))
                     RequestTranslation(fromShortcut: false);
                 _mouseDownWindow = IntPtr.Zero;
                 _suppressSelection = false;

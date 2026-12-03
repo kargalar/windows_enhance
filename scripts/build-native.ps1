@@ -1,11 +1,19 @@
-﻿param([string]$Configuration = 'Release')
+﻿param([string]$Configuration = 'Release', [switch]$MouseInputOnly)
 $ErrorActionPreference = 'Stop'
+# MSBuild can inherit a PowerShell 7 module path when launching Windows PowerShell.
+Import-Module (Join-Path $PSHOME 'Modules/Microsoft.PowerShell.Utility')
 $root = Split-Path $PSScriptRoot -Parent
 $source = Join-Path $root 'native/WinForge.Shell'
 $output = Join-Path $source "bin/x64/$Configuration"
 $developerCommands = @('18', '2022') | ForEach-Object {
     Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio/$_/BuildTools/Common7/Tools/VsDevCmd.bat"
 } | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+if (!$developerCommands) {
+    $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
+    if (Test-Path -LiteralPath $vswhere) {
+        $developerCommands = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -find 'Common7\Tools\VsDevCmd.bat' | Select-Object -First 1
+    }
+}
 if (!$developerCommands) { throw 'Visual Studio C++ Build Tools bulunamadı. Microsoft C++ araçlarını ve Windows SDK kurun.' }
 New-Item -ItemType Directory -Path $output -Force | Out-Null
 $common = '/nologo /std:c++20 /EHsc /W4 /WX /MT /permissive- /DUNICODE /D_UNICODE /DNOMINMAX /DWIN32_LEAN_AND_MEAN'
@@ -29,12 +37,16 @@ $toolchainIdentity = ($toolchainFiles | Sort-Object FullName | ForEach-Object {
     $_.FullName + ':' + (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash
 }) -join '|'
 $libraries = 'windowsapp.lib runtimeobject.lib ole32.lib oleaut32.lib user32.lib uuid.lib'
-foreach ($target in @(@{ Source = 'NotificationsPlacementTap.cpp'; Name = 'WinForge.NotificationsPlacementTap.dll'; Mode = '/LD' }, @{ Source = 'NotificationsPlacementFixture.cpp'; Name = 'WinForge.NotificationsPlacementFixture.exe'; Mode = '' }, @{ Source = 'ContextMenuTap.cpp'; Name = 'WinForge.ContextMenuTap.dll'; Mode = '/LD' }, @{ Source = 'ContextMenuFixture.cpp'; Name = 'WinForge.ContextMenuFixture.exe'; Mode = '' }, @{ Source = 'FolderDialogFixture.cpp'; Name = 'WinForge.FolderDialogFixture.exe'; Mode = '' }, @{ Source = 'FolderDialogTap.cpp'; Name = 'WinForge.FolderDialogTap.dll'; Mode = '/LD' }, @{ Source = 'ExplorerNavigationFixture.cpp'; Name = 'WinForge.ExplorerNavigationFixture.exe'; Mode = '' }, @{ Source = 'ExplorerNavigationTap.cpp'; Name = 'WinForge.ExplorerNavigationTap.dll'; Mode = '/LD' }, @{ Source = 'ShellTap.cpp'; Name = 'WinForge.ShellTap.dll'; Mode = '/LD' }, @{ Source = 'ShellHost.cpp'; Name = 'WinForge.ShellHost.exe'; Mode = '' }, @{ Source = 'ShellFixture.cpp'; Name = 'WinForge.ShellFixture.exe'; Mode = '' }, @{ Source = 'TaskbarGeometryFixture.cpp'; Name = 'WinForge.TaskbarGeometryFixture.exe'; Mode = '' }, @{ Source = 'FolderSizeHost.cpp'; Name = 'WinForge.FolderSizeHost.exe'; Mode = '' }, @{ Source = 'FolderSizeTap.cpp'; Name = 'WinForge.FolderSizeTap.dll'; Mode = '/LD' }, @{ Source = 'FolderSizeFixture.cpp'; Name = 'WinForge.FolderSizeFixture.exe'; Mode = '' })) {
+$targets = @(@{ Source = 'MouseInput.cpp'; Name = 'WinForge.MouseInput.dll'; Mode = '/LD' })
+if (!$MouseInputOnly) {
+    $targets += @(@{ Source = 'NotificationsPlacementTap.cpp'; Name = 'WinForge.NotificationsPlacementTap.dll'; Mode = '/LD' }, @{ Source = 'NotificationsPlacementFixture.cpp'; Name = 'WinForge.NotificationsPlacementFixture.exe'; Mode = '' }, @{ Source = 'ContextMenuTap.cpp'; Name = 'WinForge.ContextMenuTap.dll'; Mode = '/LD' }, @{ Source = 'ContextMenuFixture.cpp'; Name = 'WinForge.ContextMenuFixture.exe'; Mode = '' }, @{ Source = 'FolderDialogFixture.cpp'; Name = 'WinForge.FolderDialogFixture.exe'; Mode = '' }, @{ Source = 'FolderDialogTap.cpp'; Name = 'WinForge.FolderDialogTap.dll'; Mode = '/LD' }, @{ Source = 'ExplorerNavigationFixture.cpp'; Name = 'WinForge.ExplorerNavigationFixture.exe'; Mode = '' }, @{ Source = 'ExplorerNavigationTap.cpp'; Name = 'WinForge.ExplorerNavigationTap.dll'; Mode = '/LD' }, @{ Source = 'ShellTap.cpp'; Name = 'WinForge.ShellTap.dll'; Mode = '/LD' }, @{ Source = 'ShellHost.cpp'; Name = 'WinForge.ShellHost.exe'; Mode = '' }, @{ Source = 'ShellFixture.cpp'; Name = 'WinForge.ShellFixture.exe'; Mode = '' }, @{ Source = 'TaskbarGeometryFixture.cpp'; Name = 'WinForge.TaskbarGeometryFixture.exe'; Mode = '' }, @{ Source = 'FolderSizeHost.cpp'; Name = 'WinForge.FolderSizeHost.exe'; Mode = '' }, @{ Source = 'FolderSizeTap.cpp'; Name = 'WinForge.FolderSizeTap.dll'; Mode = '/LD' }, @{ Source = 'FolderSizeFixture.cpp'; Name = 'WinForge.FolderSizeFixture.exe'; Mode = '' })
+}
+foreach ($target in $targets) {
     $sourceFile = Join-Path $source $target.Source
     $outputFile = Join-Path $output $target.Name
     $objectFile = Join-Path $output ([IO.Path]::ChangeExtension($target.Source, '.obj'))
     $inputs = @(Get-Item -LiteralPath $sourceFile)
-    $inputs += @(Get-ChildItem -LiteralPath $source -Filter '*.h' -File)
+    if ($target.Source -ne 'MouseInput.cpp') { $inputs += @(Get-ChildItem -LiteralPath $source -Filter '*.h' -File) }
     if ($target.Source -in @('ShellTap.cpp', 'TaskbarGeometryFixture.cpp')) { $inputs += Get-Item -LiteralPath (Join-Path $source 'TaskbarGeometry.h') }
     if ($target.Source -in @('ContextMenuTap.cpp', 'ContextMenuFixture.cpp')) { $inputs += Get-Item -LiteralPath (Join-Path $source 'ContextMenuEngine.h') }
     if ($target.Source -eq 'ShellTap.cpp') { $inputs += Get-Item -LiteralPath (Join-Path $source 'TaskbarDockAnimation.h'), (Join-Path $source 'ExplorerCommandBar.h'), (Join-Path $source 'ExplorerCommandBarLayout.h') }
@@ -58,7 +70,7 @@ foreach ($target in @(@{ Source = 'NotificationsPlacementTap.cpp'; Name = 'WinFo
     if ($target.Source -eq 'FolderSizeHost.cpp') { $targetLibraries += ' dbghelp.lib winhttp.lib bcrypt.lib' }
     if ($target.Source -eq 'FolderSizeTap.cpp') { $targetLibraries += ' shell32.lib shlwapi.lib propsys.lib' }
     if ($target.Source -eq 'FolderSizeFixture.cpp') { $targetLibraries += ' shell32.lib' }
-    $batchFile = Join-Path $output 'compile.cmd'
+    $batchFile = Join-Path $output ([IO.Path]::ChangeExtension($target.Source, '.cmd'))
     [IO.File]::WriteAllLines($batchFile, @(
         '@echo off',
         ('call "' + $developerCommands + '" -arch=x64 -host_arch=x64 >nul'),

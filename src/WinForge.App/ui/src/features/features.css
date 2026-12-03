@@ -29,29 +29,6 @@ body:has(.feature-root) #root {
   background: #101010;
 }
 
-.network-speed-display {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: 10px;
-  white-space: nowrap;
-}
-
-.network-speed-stacked {
-  flex-direction: column;
-  align-items: flex-start;
-  gap: 2px;
-}
-
-.network-speed-value {
-  color: #ededf0;
-  font-weight: 650;
-  letter-spacing: 0.01em;
-}
-
-.download-value { color: #9bbcff; }
-.upload-value { color: #f0f0f2; }
-
 .feature-root-error {
   border: 1px solid #663b3b;
   border-radius: 12px;

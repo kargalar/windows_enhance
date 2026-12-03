@@ -42,7 +42,14 @@ if (args.Contains("--clipboard-shelf-open-only"))
 if (args.Contains("--clipboard-history-only"))
 {
     ClipboardHistoryChecks.Run(Check);
+    ClipboardHistoryChecks.RunWindowsSource(Check, live: false);
     Console.WriteLine($"PASS: {checks} Windows clipboard history checks.");
+    return;
+}
+if (args.Contains("--windows-clipboard-live"))
+{
+    ClipboardHistoryChecks.RunWindowsSource(Check, live: true);
+    Console.WriteLine($"PASS: {checks} live Windows clipboard history checks.");
     return;
 }
 if (args.Contains("--video-only"))

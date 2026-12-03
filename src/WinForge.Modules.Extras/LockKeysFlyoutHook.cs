@@ -63,6 +63,13 @@ internal sealed class LockKeysFlyoutHook : IDisposable
                 if (IsVolumeHardwareKey(key) && _handleVolumeKey is not null &&
                     Application.Current?.Dispatcher is { HasShutdownStarted: false } dispatcher)
                 {
+                    var next = Native.CallNextHookEx(IntPtr.Zero, code, message, data);
+                    if (next != IntPtr.Zero)
+                    {
+                        if (key == VolumeMuteKey && isKeyUp) _muteKeyDown = false;
+                        return next;
+                    }
+
                     // Consume both edges so Windows cannot open its own volume OSD.
                     // Repeated volume presses still adjust the level; mute toggles once per press.
                     if (isKeyDown && (key != VolumeMuteKey || !_muteKeyDown))

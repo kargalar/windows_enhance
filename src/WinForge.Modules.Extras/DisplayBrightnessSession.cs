@@ -1,38 +1,47 @@
 using System.Runtime.InteropServices;
 using System.Text;
-using System.Text.Json;
-using System.Text.RegularExpressions;
-using System.Windows;
-using System.Windows.Controls;
-using System.Windows.Input;
-using System.Windows.Media;
-using System.Windows.Threading;
 using WinForge.Core;
 
 namespace WinForge.Modules.Extras;
 
 internal sealed class DisplayBrightnessSession : IDisposable
 {
-    private readonly string _displayTopology = CurrentTopology();
-    private static string CurrentTopology() => string.Join(";", DesktopDisplays.Enumerate()
-        .OrderBy(display => display.DeviceName).Select(display => $"{display.DeviceName}:{display.Bounds.Left},{display.Bounds.Top},{display.Bounds.Right},{display.Bounds.Bottom}"));
-    internal bool MatchesCurrentDisplays => _displayTopology == CurrentTopology();
     private readonly long _discoveredAt = Environment.TickCount64;
-    internal bool NeedsBrightnessRediscovery => ShouldRediscoverBrightness(MatchesCurrentDisplays,
-        Monitors.Count(monitor => monitor.SupportsBrightness || monitor.VcpBrightness is not null),
-        DesktopDisplays.Enumerate().Count, Environment.TickCount64 - _discoveredAt);
+    private readonly Dictionary<string, int> _shortcutTargets = new(StringComparer.OrdinalIgnoreCase);
+    private InternalPanelBrightnessService.Writer? _panelWriter;
+    private string? Topology { get; init; }
+    internal int ConnectedDisplayCount { get; }
 
-    internal static bool ShouldRediscoverBrightness(bool topologyMatches, int supported, int connected, long ageMilliseconds) =>
-        !topologyMatches || (supported < connected && ageMilliseconds >= 5000);
-    private const uint MonitorDefaultToNearest = 2;
+    internal bool ShouldRetryDiscovery(bool writeFailed) =>
+        Environment.TickCount64 - _discoveredAt >= 5000 &&
+        (writeFailed || ConnectedDisplayCount == 0 || _monitors.Count + _internalPanels.Count < ConnectedDisplayCount);
+
+    private static List<(DesktopDisplay Display, string?[] MonitorIds)> ReadActiveDisplays()
+    {
+        var attachedDevices = DisplayDevices.Enumerate().Where(device => DisplayDevices.IsActive(device.Flags))
+            .Select(device => device.Name).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var displays = new List<(DesktopDisplay, string?[])>();
+        foreach (var display in DesktopDisplays.Enumerate().Where(display => attachedDevices.Contains(display.DeviceName)))
+        {
+            var monitors = DisplayDevices.Enumerate(display.DeviceName)
+                .Where(device => DisplayDevices.IsActive(device.Flags))
+                .Select(device => DisplayDevices.GetMonitorInstanceId(device.Id)).ToArray();
+            if (monitors.Length > 0) displays.Add((display, monitors));
+        }
+
+        return displays;
+    }
+
     private readonly List<PhysicalMonitor> _monitors;
     private readonly List<InternalPanelBrightness> _internalPanels;
     private bool _disposed;
 
-    private DisplayBrightnessSession(List<PhysicalMonitor> monitors, IReadOnlyList<InternalPanelBrightness> internalPanels)
+    private DisplayBrightnessSession(List<PhysicalMonitor> monitors, IReadOnlyList<InternalPanelBrightness> internalPanels,
+        int connectedDisplayCount)
     {
         _monitors = monitors;
         _internalPanels = internalPanels.ToList();
+        ConnectedDisplayCount = connectedDisplayCount;
     }
 
     public IReadOnlyList<DisplayBrightnessMonitor> Monitors => _monitors
@@ -52,16 +61,31 @@ internal sealed class DisplayBrightnessSession : IDisposable
             panel.Levels.Count == 0 ? 0u : panel.Levels.Max(), panel.Current, true, IsInternalPanel: true)))
         .ToArray();
 
-    public static DisplayBrightnessSession Discover()
+    public static DisplayBrightnessSession Discover() => Discover(brightnessOnly: false);
+
+    internal static DisplayBrightnessSession DiscoverBrightnessOnly() => Discover(brightnessOnly: true);
+
+    private static DisplayBrightnessSession Discover(bool brightnessOnly)
     {
+        var active = ReadActiveDisplays();
+        var activeMonitorIds = active.SelectMany(item => item.MonitorIds).OfType<string>()
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var panels = InternalPanelBrightnessService.Discover(activeMonitorIds);
         var monitors = new List<PhysicalMonitor>();
-        MonitorEnumCallback callback = (handle, _, _, _) =>
+        foreach (var (display, monitorIds) in active)
         {
-            var displayName = GetDisplayName(handle);
-            if (!GetNumberOfPhysicalMonitorsFromHMONITOR(handle, out var count) || count == 0) return true;
+            // WMI already owns brightness when this display maps to a single known internal panel.
+            if (brightnessOnly && monitorIds is [{ } monitorId] &&
+                panels.Any(panel => InternalPanelBrightnessService.MatchesMonitorInstance(
+                    InternalPanelBrightnessService.GetInstanceName(panel.Id), monitorId)))
+                continue;
+
+            var displayName = display.DeviceName;
+            var handle = display.Handle;
+            if (!GetNumberOfPhysicalMonitorsFromHMONITOR(handle, out var count) || count == 0) continue;
 
             var physical = new PhysicalMonitorInfo[count];
-            if (!GetPhysicalMonitorsFromHMONITOR(handle, count, physical)) return true;
+            if (!GetPhysicalMonitorsFromHMONITOR(handle, count, physical)) continue;
 
             for (var index = 0; index < physical.Length; index++)
             {
@@ -72,13 +96,15 @@ internal sealed class DisplayBrightnessSession : IDisposable
                     var description = string.IsNullOrWhiteSpace(native.Description)
                         ? $"Fiziksel ekran {index + 1}"
                         : native.Description.Trim();
-                    var brightnessSupported = TryReadBrightness(native.Handle, out var minimum, out var current, out var maximum);
-                    var supportedCodes = GetCapabilities(native.Handle);
-                    var genericBrightness = ReadFeature(native.Handle, 0x10, supportedCodes);
-                    var contrast = ReadFeature(native.Handle, 0x12, supportedCodes);
-                    var volume = ReadFeature(native.Handle, 0x62, supportedCodes);
-                    var inputSource = ReadFeature(native.Handle, 0x60, supportedCodes);
-                    var colorPreset = ReadFeature(native.Handle, 0x14, supportedCodes);
+                    var brightnessSupported = TryReadBrightness(native.Handle, out var minimum, out var current,
+                        out var maximum, attempts: brightnessOnly ? 1 : 3);
+                    var supportedCodes = brightnessOnly ? null : GetCapabilities(native.Handle);
+                    var genericBrightness = !brightnessOnly || !brightnessSupported
+                        ? ReadFeature(native.Handle, 0x10, supportedCodes, attempts: brightnessOnly ? 1 : 3) : null;
+                    var contrast = brightnessOnly ? null : ReadFeature(native.Handle, 0x12, supportedCodes);
+                    var volume = brightnessOnly ? null : ReadFeature(native.Handle, 0x62, supportedCodes);
+                    var inputSource = brightnessOnly ? null : ReadFeature(native.Handle, 0x60, supportedCodes);
+                    var colorPreset = brightnessOnly ? null : ReadFeature(native.Handle, 0x14, supportedCodes);
                     if (!brightnessSupported && genericBrightness is null && contrast is null && volume is null && inputSource is null && colorPreset is null)
                     {
                         DestroyPhysicalMonitor(native.Handle);
@@ -96,20 +122,29 @@ internal sealed class DisplayBrightnessSession : IDisposable
                     DestroyPhysicalMonitor(native.Handle);
                 }
             }
-
-            return true;
-        };
-
-        if (!EnumDisplayMonitors(IntPtr.Zero, IntPtr.Zero, callback, IntPtr.Zero))
-        {
-            foreach (var monitor in monitors) DestroyPhysicalMonitor(monitor.Handle);
-            throw new InvalidOperationException("Ekranlar listelenemedi.");
         }
 
-        return new DisplayBrightnessSession(monitors, InternalPanelBrightnessService.Discover());
+        return new DisplayBrightnessSession(monitors, panels, active.Count)
+        {
+            Topology = brightnessOnly ? GetTopology(active) : null
+        };
     }
 
+    internal bool HasCurrentTopology() => Topology is null ||
+        string.Equals(Topology, GetTopology(ReadActiveDisplays()), StringComparison.OrdinalIgnoreCase);
+
+    private static string GetTopology(IEnumerable<(DesktopDisplay Display, string?[] MonitorIds)> active) =>
+        string.Join(';', active.Select(item => $"{item.Display.DeviceName}:{item.Display.Handle}:{string.Join(',', item.MonitorIds)}")
+            .Order(StringComparer.Ordinal));
+
     public bool SetBrightness(string id, int percent, out int appliedPercent)
+    {
+        var success = SetBrightness(id, percent, skipUnchanged: false, out appliedPercent);
+        if (success) _shortcutTargets.Remove(id);
+        return success;
+    }
+
+    private bool SetBrightness(string id, int percent, bool skipUnchanged, out int appliedPercent)
     {
         ThrowIfDisposed();
         if (InternalPanelBrightnessService.IsInternalId(id))
@@ -122,8 +157,13 @@ internal sealed class DisplayBrightnessSession : IDisposable
                 return false;
             }
             var panel = _internalPanels[index];
-            if (!InternalPanelBrightnessService.SetBrightness(panel, percent, out appliedPercent)) return false;
-            _internalPanels[index] = panel with { Current = InternalPanelBrightnessService.MapPercentToLevel(percent, panel.Levels) };
+            var brightness = InternalPanelBrightnessService.MapPercentToLevel(percent, panel.Levels);
+            appliedPercent = InternalPanelBrightnessService.MapLevelToPercent(panel.Current, panel.Levels);
+            if (skipUnchanged && panel.Current == brightness) return true;
+            _panelWriter ??= new InternalPanelBrightnessService.Writer();
+            if (!_panelWriter.SetBrightness(panel, brightness)) return false;
+            appliedPercent = InternalPanelBrightnessService.MapLevelToPercent(brightness, panel.Levels);
+            _internalPanels[index] = panel with { Current = brightness };
             return true;
         }
         var monitor = FindPhysicalMonitor(id);
@@ -141,6 +181,11 @@ internal sealed class DisplayBrightnessSession : IDisposable
                 return false;
             }
             var genericValue = (uint)Math.Round(Math.Clamp(percent, 0, 100) * monitor.GenericBrightness.Maximum / 100d);
+            if (skipUnchanged && genericValue == monitor.GenericBrightness.CurrentValue)
+            {
+                appliedPercent = monitor.GenericBrightness.Percent;
+                return true;
+            }
             if (!SetVCPFeature(monitor.Handle, 0x10, genericValue))
             {
                 Thread.Sleep(40);
@@ -156,6 +201,11 @@ internal sealed class DisplayBrightnessSession : IDisposable
         }
 
         var value = BrightnessPercent.ToMonitorValue(percent, monitor.Minimum, monitor.Maximum);
+        if (skipUnchanged && value == monitor.Current)
+        {
+            appliedPercent = BrightnessPercent.FromMonitorValue(value, monitor.Minimum, monitor.Maximum);
+            return true;
+        }
         if (!SetMonitorBrightness(monitor.Handle, value))
         {
             Thread.Sleep(40);
@@ -180,22 +230,53 @@ internal sealed class DisplayBrightnessSession : IDisposable
         return true;
     }
 
-    internal (int Supported, int Applied, int Failed, int? Brightness) AdjustBrightnessForDevice(string deviceName, int delta)
+    internal (int Supported, int Applied, int Failed, int? Brightness) ApplyShortcutBrightness(BrightnessSteps steps)
     {
         ThrowIfDisposed();
-        return AdjustBrightness(FindMonitorsForDevice(Monitors, deviceName), delta);
+        return ApplyMappedBrightness(Monitors, monitor =>
+            steps.Apply(_shortcutTargets.GetValueOrDefault(monitor.Id, monitor.Percent)), (id, target) =>
+            {
+                if (!SetBrightness(id, target, skipUnchanged: true, out var applied)) return null;
+                // A hardware level may be coarser than the configured step.
+                _shortcutTargets[id] = target;
+                return applied;
+            });
     }
 
-    internal (int Supported, int Applied, int Failed, int? Brightness) AdjustBrightnessForAllDisplays(int delta)
+    internal void RefreshShortcutBrightness()
     {
         ThrowIfDisposed();
-        return AdjustBrightness(Monitors, delta);
-    }
+        foreach (var monitor in _monitors)
+        {
+            var id = monitor.Info!.Id;
+            if (monitor.Info.SupportsBrightness)
+            {
+                if (GetMonitorBrightness(monitor.Handle, out _, out var current, out _) && monitor.Current != current)
+                {
+                    monitor.Current = current;
+                    _shortcutTargets.Remove(id);
+                }
+            }
+            else if (monitor.GenericBrightness is { } feature &&
+                GetVCPFeatureAndVCPFeatureReply(monitor.Handle, 0x10, out _, out var current, out _) &&
+                feature.CurrentValue != current)
+            {
+                feature.CurrentValue = current;
+                _shortcutTargets.Remove(id);
+            }
+        }
 
-    private (int Supported, int Applied, int Failed, int? Brightness) AdjustBrightness(
-        IEnumerable<DisplayBrightnessMonitor> monitors, int delta)
-    {
-        return ApplyBrightnessToMonitors(monitors, null, delta);
+        if (_internalPanels.Count == 0) return;
+        var refreshedPanels = InternalPanelBrightnessService.Discover(_internalPanels
+            .Select(panel => InternalPanelBrightnessService.GetInstanceName(panel.Id)).ToHashSet(StringComparer.OrdinalIgnoreCase));
+        for (var index = 0; index < _internalPanels.Count; index++)
+        {
+            var panel = _internalPanels[index];
+            var refreshed = refreshedPanels.FirstOrDefault(candidate => candidate.Id.Equals(panel.Id, StringComparison.OrdinalIgnoreCase));
+            if (refreshed is null || refreshed.Current == panel.Current) continue;
+            _internalPanels[index] = refreshed;
+            _shortcutTargets.Remove(panel.Id);
+        }
     }
 
     internal (int Supported, int Applied, int Failed, int? Brightness) SetBrightnessForAllDisplays(int percent) =>
@@ -211,7 +292,12 @@ internal sealed class DisplayBrightnessSession : IDisposable
 
     // Absolute requests share a target; relative requests use each monitor's current value.
     internal static (int Supported, int Applied, int Failed, int? Brightness) ApplyBrightnessToMonitors(
-        IEnumerable<DisplayBrightnessMonitor> monitors, int? percent, int delta, Func<string, int, int?> setBrightness)
+        IEnumerable<DisplayBrightnessMonitor> monitors, int? percent, int delta, Func<string, int, int?> setBrightness) =>
+        ApplyMappedBrightness(monitors, monitor => Math.Clamp(percent ?? monitor.Percent + delta, 0, 100), setBrightness);
+
+    private static (int Supported, int Applied, int Failed, int? Brightness) ApplyMappedBrightness(
+        IEnumerable<DisplayBrightnessMonitor> monitors, Func<DisplayBrightnessMonitor, int> getTarget,
+        Func<string, int, int?> setBrightness)
     {
         var targets = monitors.Where(monitor => monitor.SupportsBrightness || monitor.VcpBrightness is not null).ToArray();
         if (targets.Length == 0) return (0, 0, 0, null);
@@ -220,10 +306,9 @@ internal sealed class DisplayBrightnessSession : IDisposable
         // Some drivers share a DDC/CI transport; serialize writes to avoid dropping a sibling display's command.
         foreach (var monitor in targets)
         {
-            var target = Math.Clamp(percent ?? monitor.Percent + delta, 0, 100);
             try
             {
-                if (setBrightness(monitor.Id, target) is not { } actual) continue;
+                if (setBrightness(monitor.Id, getTarget(monitor)) is not { } actual) continue;
                 applied++;
                 total += actual;
             }
@@ -231,25 +316,6 @@ internal sealed class DisplayBrightnessSession : IDisposable
         }
         return (targets.Length, applied, targets.Length - applied,
             applied == 0 ? null : (int)Math.Round(total / (double)applied));
-    }
-
-    internal static IReadOnlyList<DisplayBrightnessMonitor> FindMonitorsForDevice(
-        IEnumerable<DisplayBrightnessMonitor> monitors, string deviceName)
-    {
-        if (string.IsNullOrWhiteSpace(deviceName)) return Array.Empty<DisplayBrightnessMonitor>();
-        var prefix = deviceName.Trim() + ":";
-        return monitors.Where(monitor => monitor.Id.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)).ToArray();
-    }
-
-    internal static bool TryGetCursorDisplayDeviceName(out string deviceName)
-    {
-        deviceName = string.Empty;
-        if (!GetCursorPos(out var cursor)) return false;
-        var monitor = MonitorFromPoint(cursor, MonitorDefaultToNearest);
-        var info = new MonitorInfoEx { Size = Marshal.SizeOf<MonitorInfoEx>(), DeviceName = string.Empty };
-        if (monitor == IntPtr.Zero || !GetMonitorInfo(monitor, ref info) || string.IsNullOrWhiteSpace(info.DeviceName)) return false;
-        deviceName = info.DeviceName;
-        return true;
     }
 
     public bool SetFeature(string id, byte code, uint value, out uint appliedValue)
@@ -287,13 +353,13 @@ internal sealed class DisplayBrightnessSession : IDisposable
     private PhysicalMonitor? FindPhysicalMonitor(string id) => _monitors.FirstOrDefault(monitor =>
         string.Equals(monitor.Info?.Id, id, StringComparison.OrdinalIgnoreCase));
 
-    private static bool TryReadBrightness(IntPtr monitor, out uint minimum, out uint current, out uint maximum)
+    private static bool TryReadBrightness(IntPtr monitor, out uint minimum, out uint current, out uint maximum, int attempts)
     {
-        for (var attempt = 0; attempt < 3; attempt++)
+        for (var attempt = 0; attempt < attempts; attempt++)
         {
             if (GetMonitorBrightness(monitor, out minimum, out current, out maximum) && maximum > minimum)
                 return true;
-            if (attempt < 2) Thread.Sleep(40);
+            if (attempt + 1 < attempts) Thread.Sleep(40);
         }
         minimum = current = maximum = 0;
         return false;
@@ -308,19 +374,20 @@ internal sealed class DisplayBrightnessSession : IDisposable
             : new Dictionary<byte, IReadOnlyList<uint>>();
     }
 
-    private static MutableVcpFeature? ReadFeature(IntPtr monitor, byte code, IReadOnlyDictionary<byte, IReadOnlyList<uint>> supportedCodes)
+    private static MutableVcpFeature? ReadFeature(IntPtr monitor, byte code,
+        IReadOnlyDictionary<byte, IReadOnlyList<uint>>? supportedCodes, int attempts = 3)
     {
-        if (!supportedCodes.TryGetValue(code, out var supportedValues))
+        if (supportedCodes is null || !supportedCodes.TryGetValue(code, out var supportedValues))
         {
             if (code != 0x10) return null;
             supportedValues = Array.Empty<uint>();
         }
         uint current = 0, maximum = 0;
         var read = false;
-        for (var attempt = 0; attempt < 3; attempt++)
+        for (var attempt = 0; attempt < attempts; attempt++)
         {
             if (GetVCPFeatureAndVCPFeatureReply(monitor, code, out _, out current, out maximum)) { read = true; break; }
-            if (attempt < 2) Thread.Sleep(80);
+            if (attempt + 1 < attempts) Thread.Sleep(80);
         }
         if (!read) return null;
         var isContinuous = MonitorCapabilitiesParser.IsContinuousFeature(supportedValues);
@@ -333,16 +400,9 @@ internal sealed class DisplayBrightnessSession : IDisposable
     {
         if (_disposed) return;
         _disposed = true;
+        _panelWriter?.Dispose();
         foreach (var monitor in _monitors) DestroyPhysicalMonitor(monitor.Handle);
         _monitors.Clear();
-    }
-
-    private static string GetDisplayName(IntPtr monitor)
-    {
-        var info = new MonitorInfoEx { Size = Marshal.SizeOf<MonitorInfoEx>() };
-        return GetMonitorInfo(monitor, ref info) && !string.IsNullOrWhiteSpace(info.DeviceName)
-            ? info.DeviceName.TrimEnd('\0')
-            : "Ekran";
     }
 
     private void ThrowIfDisposed()
@@ -375,13 +435,6 @@ internal sealed class DisplayBrightnessSession : IDisposable
         };
     }
 
-    [DllImport("user32.dll", SetLastError = true)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool GetCursorPos(out POINT point);
-
-    [DllImport("user32.dll")]
-    private static extern IntPtr MonitorFromPoint(POINT point, uint flags);
-
     private sealed class MutableVcpFeature(byte code, uint currentValue, uint maximum,
         IReadOnlyList<uint> supportedValues, bool isContinuous)
     {
@@ -401,24 +454,6 @@ internal sealed class DisplayBrightnessSession : IDisposable
         public IntPtr Handle;
         [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string Description;
     }
-
-    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
-    private struct MonitorInfoEx
-    {
-        public int Size;
-        public RECT Monitor;
-        public RECT Work;
-        public uint Flags;
-        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string DeviceName;
-    }
-
-    private delegate bool MonitorEnumCallback(IntPtr monitor, IntPtr deviceContext, IntPtr rect, IntPtr data);
-
-    [DllImport("user32.dll", SetLastError = true)]
-    private static extern bool EnumDisplayMonitors(IntPtr deviceContext, IntPtr clipRect, MonitorEnumCallback callback, IntPtr data);
-
-    [DllImport("user32.dll", EntryPoint = "GetMonitorInfoW", CharSet = CharSet.Unicode, SetLastError = true)]
-    private static extern bool GetMonitorInfo(IntPtr monitor, ref MonitorInfoEx info);
 
     [DllImport("Dxva2.dll", SetLastError = true)]
     private static extern bool GetNumberOfPhysicalMonitorsFromHMONITOR(IntPtr monitor, out uint count);

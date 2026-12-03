@@ -1,4 +1,14 @@
 <Project>
+  <Target Name="ExcludeWinForgeLauncherFromTestOutputs" AfterTargets="GetCopyToOutputDirectoryItems"
+          Condition="'$(MSBuildProjectName)' == 'WinForge.RegressionTests' Or '$(MSBuildProjectName)' == 'WinForge.CaptureTests'">
+    <ItemGroup>
+      <_SourceItemsToCopyToOutputDirectory Remove="@(_SourceItemsToCopyToOutputDirectory)"
+                                           Condition="'%(_SourceItemsToCopyToOutputDirectory.TargetPath)' == 'WinForge.exe'" />
+      <AllItemsFullPathWithTargetPath Remove="@(AllItemsFullPathWithTargetPath)"
+                                      Condition="'%(AllItemsFullPathWithTargetPath.TargetPath)' == 'WinForge.exe'" />
+    </ItemGroup>
+  </Target>
+
   <Target Name="EnforceNativeDependencyPolicy" BeforeTargets="CollectPackageReferences;ResolveReferences">
     <ItemGroup>
       <FileToolPackage Include="Microsoft.Data.Sqlite" Condition="'$(MSBuildProjectName)' == 'WinForge.History'" />

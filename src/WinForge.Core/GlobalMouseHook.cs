@@ -1,12 +1,11 @@
-using System.Runtime.InteropServices;
+using System.Windows.Threading;
 
 namespace WinForge.Core;
 
 public sealed class GlobalMouseHook : IDisposable
 {
     public readonly record struct Input(int Message, POINT Point, int WheelDelta, int XButton);
-    private Native.LowLevelMouseProc? _callback;
-    private IntPtr _hook;
+    private IDisposable? _subscription;
 
     public event Action<POINT>? LeftButtonDown;
     public event Action<POINT>? RightButtonDown;
@@ -15,48 +14,67 @@ public sealed class GlobalMouseHook : IDisposable
     public event Action<POINT>? MiddleButtonUp;
     public event Action<POINT, int>? WheelMoved;
 
-    /// <summary>Fast optional filter. True consumes native input after observers run; never perform blocking work here.</summary>
+    /// <summary>Fast optional filter. True consumes native input. Observers run on the installing dispatcher; never perform blocking work here.</summary>
     public Func<Input, bool>? EventFilter { get; set; }
 
     /// <summary>Reports callback failures. Reporting must also remain fast and nonblocking.</summary>
     public Action<Exception>? ErrorHandler { get; set; }
 
-    public bool IsInstalled => _hook != IntPtr.Zero;
+    public bool IsInstalled => Volatile.Read(ref _subscription) is not null;
 
-    public void Install()
+    public void Install(params int[] messages) => Install(allowFullscreen: false, messages);
+
+    public void Install(bool allowFullscreen, params int[] messages)
     {
-        if (_hook != IntPtr.Zero) return;
-
-        _callback = Handle;
-        _hook = Native.SetWindowsHookEx(Native.WH_MOUSE_LL, _callback, Native.GetModuleHandle(null), 0);
-        if (_hook == IntPtr.Zero)
-            throw new InvalidOperationException("Fare kancası kurulamadı.");
-    }
-
-    private IntPtr Handle(int nCode, IntPtr wParam, IntPtr lParam)
-    {
-        using var timing = PerformanceTrace.Measure("input.mouse.callback");
-        if (nCode >= 0)
+        if (IsInstalled) return;
+        var dispatcher = Dispatcher.CurrentDispatcher;
+        IDisposable? subscription = null;
+        subscription = MouseInputHook.Subscribe((message, info) =>
         {
-            var message = wParam.ToInt64() & 0xffff;
-            if (message is Native.WM_LBUTTONDOWN or Native.WM_RBUTTONDOWN or Native.WM_MBUTTONDOWN or Native.WM_XBUTTONDOWN
-                or Native.WM_MBUTTONUP or Native.WM_MOUSEWHEEL)
-            {
-                var info = Marshal.PtrToStructure<MSLLHOOKSTRUCT>(lParam);
-                if (ProcessInput(new((int)message, info.pt, (short)((info.mouseData >> 16) & 0xffff), GetXButtonNumber(info.mouseData))))
-                    return new IntPtr(1);
-            }
-        }
-
-        return Native.CallNextHookEx(_hook, nCode, wParam, lParam);
+            var current = Volatile.Read(ref _subscription);
+            if (current is null || current != subscription) return false;
+            var input = new Input(message, info.pt, (short)(info.mouseData >> 16), GetXButtonNumber(info.mouseData));
+            if (HotkeyService.IsCapturing && input.Message != Native.WM_MBUTTONUP) return false;
+            var suppress = Filter(input);
+            if (HasObservers(message))
+                dispatcher.BeginInvoke(DispatcherPriority.Input, new Action(() =>
+                {
+                    if (_subscription == current) NotifyObservers(input);
+                }));
+            return suppress;
+        }, allowFullscreen, messages.Length > 0 ? messages :
+            [Native.WM_LBUTTONDOWN, Native.WM_RBUTTONDOWN, Native.WM_MBUTTONDOWN, Native.WM_XBUTTONDOWN,
+                Native.WM_MBUTTONUP, Native.WM_MOUSEWHEEL]);
+        Volatile.Write(ref _subscription, subscription);
     }
 
     internal bool ProcessInput(Input input)
     {
         if (HotkeyService.IsCapturing && input.Message != Native.WM_MBUTTONUP) return false;
-        var suppress = false;
-        try { suppress = EventFilter?.Invoke(input) == true; }
-        catch (Exception exception) { ReportError(exception); }
+        var suppress = Filter(input);
+        NotifyObservers(input);
+        return suppress;
+    }
+
+    private bool Filter(Input input)
+    {
+        try { return EventFilter?.Invoke(input) == true; }
+        catch (Exception exception) { ReportError(exception); return false; }
+    }
+
+    private bool HasObservers(int message) => message switch
+    {
+        Native.WM_LBUTTONDOWN => LeftButtonDown is not null,
+        Native.WM_RBUTTONDOWN => RightButtonDown is not null,
+        Native.WM_MBUTTONDOWN => MiddleButtonDown is not null,
+        Native.WM_XBUTTONDOWN => XButtonDown is not null,
+        Native.WM_MBUTTONUP => MiddleButtonUp is not null,
+        Native.WM_MOUSEWHEEL => WheelMoved is not null,
+        _ => false
+    };
+
+    private void NotifyObservers(Input input)
+    {
         switch (input.Message)
         {
             case Native.WM_LBUTTONDOWN: Notify(LeftButtonDown, input.Point); break;
@@ -68,7 +86,6 @@ public sealed class GlobalMouseHook : IDisposable
             case Native.WM_MBUTTONUP: Notify(MiddleButtonUp, input.Point); break;
             case Native.WM_MOUSEWHEEL: Notify(WheelMoved, input.Point, input.WheelDelta); break;
         }
-        return suppress;
     }
 
     private void Notify<T>(Action<T>? observers, T value)
@@ -103,14 +120,5 @@ public sealed class GlobalMouseHook : IDisposable
         return button is 1 or 2 ? button : 0;
     }
 
-    public void Dispose()
-    {
-        if (_hook != IntPtr.Zero)
-        {
-            Native.UnhookWindowsHookEx(_hook);
-            _hook = IntPtr.Zero;
-        }
-
-        _callback = null;
-    }
+    public void Dispose() => Interlocked.Exchange(ref _subscription, null)?.Dispose();
 }

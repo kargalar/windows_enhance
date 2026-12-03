@@ -2357,8 +2357,8 @@
         },
         {
           "key": "brightness-hotkeys-enabled",
-          "label": "İmleçteki ekran için parlaklık kısayolları",
-          "description": "Ctrl+Alt+F11 parlaklığı azaltır, Ctrl+Alt+F12 artırır. Yalnızca imlecin bulunduğu ekran değiştirilir.",
+          "label": "Tüm ekranlar için parlaklık kısayolları",
+          "description": "Ctrl+Alt+F11 parlaklığı azaltır, Ctrl+Alt+F12 artırır. Desteklenen tüm ekranlar kendi mevcut seviyelerine göre ayarlanır.",
           "section": null,
           "kind": "toggle",
           "defaultValue": false,
@@ -3868,7 +3868,7 @@
         {
           "key": "capture-screens",
           "label": "Ekran görüntülerini kaydet",
-          "description": "Kapalıyken uygulama, web sitesi, klasör ve internet kullanımı takibi devam eder.",
+          "description": "Tam ekran uygulama öndeyken otomatik ekran kaydı ve OCR kuyruğu duraklar. Kullanım takibi devam eder.",
           "section": null,
           "kind": "toggle",
           "defaultValue": true,
@@ -4280,8 +4280,21 @@
       "settings": [
         {
           "key": "zone-auto-place-new-windows",
-          "label": "Yeni pencereleri boş bölgelere yerleştir",
-          "description": "Yeni açılan uygun pencereleri aynı ekrandaki en az dolu bölgeye yerleştirir.",
+          "label": "Yeni pencereleri bölgelere yerleştir",
+          "description": "Yeni açılan uygun pencereleri hedef monitördeki en az dolu bölgeye yerleştirir.",
+          "section": null,
+          "kind": "toggle",
+          "defaultValue": true,
+          "value": true,
+          "min": 0,
+          "max": 100,
+          "options": [],
+          "optionLabels": {}
+        },
+        {
+          "key": "zone-place-on-cursor-monitor",
+          "label": "Yeni pencereleri imlecin bulunduğu monitöre taşı",
+          "description": "Otomatik bölge yerleştirme açıkken pencerenin açıldığı anda imlecin bulunduğu monitörü hedefler.",
           "section": null,
           "kind": "toggle",
           "defaultValue": true,

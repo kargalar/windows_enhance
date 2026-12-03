@@ -29,6 +29,7 @@ public sealed class AlwaysOnTopModule : ITweakModule
 
     private IModuleContext? _context;
     private IDisposable? _hotkey;
+    private WindowEventObserver? _destroyed;
     private readonly Dictionary<IntPtr, bool> _pinned = new();
     private readonly Dictionary<IntPtr, BorderOverlay> _overlays = new();
 
@@ -101,6 +102,7 @@ public sealed class AlwaysOnTopModule : ITweakModule
         }
         if (_pinned.Count > 0)
             throw new InvalidOperationException("Bazı pencerelerin önceki sabitleme durumu geri yüklenemedi.");
+        ReleaseObserverIfIdle();
         IsActive = false;
     }
 
@@ -170,13 +172,16 @@ public sealed class AlwaysOnTopModule : ITweakModule
             }
             _pinned.Remove(window);
             RemoveOverlay(window);
+            ReleaseObserverIfIdle();
             context.Notify($"Sabitleme kaldırıldı: {label}");
         }
         else
         {
+            _destroyed ??= new(WindowEventObserver.ObjectDestroy, WindowEventObserver.ObjectDestroy, OnWindowDestroyed, ReportBorderError);
             originalTopmost = (Native.GetWindowLongPtr(window, Native.GWL_EXSTYLE).ToInt64() & WsExTopmost) != 0;
             if (!SetTopmost(window, true))
             {
+                ReleaseObserverIfIdle();
                 context.Notify("Pencere üste sabitlenemedi. Pencerenin izinlerini kontrol edin.");
                 return;
             }
@@ -217,10 +222,35 @@ public sealed class AlwaysOnTopModule : ITweakModule
         if (_overlays.ContainsKey(window)) return;
 
         var (color, thickness) = BorderStyle;
-        var overlay = new BorderOverlay(window, color, thickness);
-        _overlays[window] = overlay;
-        overlay.Start();
+        var overlay = new BorderOverlay(window, color, thickness, ReportBorderError);
+        _overlays.Add(window, overlay);
+        try
+        {
+            overlay.Start();
+        }
+        catch (Exception error)
+        {
+            RemoveOverlay(window);
+            ReportBorderError(error);
+        }
     }
+
+    private void OnWindowDestroyed(WindowEventObserver.WindowEvent change)
+    {
+        if (!_pinned.Remove(change.Window)) return;
+        try { RemoveOverlay(change.Window); }
+        finally { ReleaseObserverIfIdle(); }
+    }
+
+    private void ReleaseObserverIfIdle()
+    {
+        if (_pinned.Count != 0) return;
+        var observer = _destroyed;
+        _destroyed = null;
+        observer?.Dispose();
+    }
+
+    private void ReportBorderError(Exception error) => _context?.Log.Error("Sabitleme için Windows pencere olayı işlenemedi.", error);
 
     private void RemoveOverlay(IntPtr window)
     {

@@ -3,6 +3,7 @@ import { Icon } from '../Icon';
 import './clipboard-history.css';
 
 type Filter = 'all' | 'text' | 'image';
+type Source = 'local' | 'windows';
 type Clip = {
   id: number;
   copiedAt: number;
@@ -21,6 +22,9 @@ export type ClipboardHistoryState = {
   loading: boolean;
   loadingMore?: boolean;
   error: string;
+  shortcut?: string;
+  source?: Source;
+  sourceNotice?: string;
   page: number;
   hasNext: boolean;
   items: Clip[];
@@ -30,6 +34,7 @@ const labels = {
   tr: {
     title: 'Pano Geçmişi', search: 'Geçmişte ara', all: 'Tümü', text: 'Metinler', image: 'Görseller',
     type: 'İçerik türü', imageItem: 'Görsel', textItem: 'Metin', close: 'Kapat',
+    source: 'Geçmiş kaynağı', local: 'WinForge', windows: 'Windows',
     copy: 'Panoya kopyala', select: 'Seç', empty: 'Pano geçmişi boş',
     emptyHint: 'Kopyaladığın metin ve görseller burada görünür.', noResults: 'Eşleşen öğe yok',
     loading: 'Geçmiş yükleniyor…', loadingMore: 'Daha fazla yükleniyor…', endOfHistory: 'Geçmişin sonu',
@@ -38,6 +43,7 @@ const labels = {
   en: {
     title: 'Clipboard History', search: 'Search history', all: 'All', text: 'Text', image: 'Images',
     type: 'Content type', imageItem: 'Image', textItem: 'Text', close: 'Close',
+    source: 'History source', local: 'WinForge', windows: 'Windows',
     copy: 'Copy to clipboard', select: 'Select', empty: 'Clipboard history is empty',
     emptyHint: 'Text and images you copy will appear here.', noResults: 'No matching items',
     loading: 'Loading history…', loadingMore: 'Loading more…', endOfHistory: 'End of history',
@@ -53,6 +59,7 @@ export function ClipboardHistoryView({ state, send }: {
   const [query, setQuery] = useState('');
   const [kind, setKind] = useState<Filter>('all');
   const [selected, setSelected] = useState<number | null>(null);
+  const source = state.source ?? 'local';
   const search = useRef<HTMLInputElement>(null);
   const scrollContainer = useRef<HTMLDivElement>(null);
   const list = useRef<HTMLUListElement>(null);
@@ -133,12 +140,22 @@ export function ClipboardHistoryView({ state, send }: {
       <header className="clipboard-history-header">
         <span className="clipboard-history-mark"><Icon name="files" size={16} /></span>
         <h1 id="clipboard-history-title">{text.title}</h1>
-        <kbd>Win + V</kbd>
+        <kbd>{(state.shortcut ?? 'Win+V').replaceAll('+', ' + ')}</kbd>
         <button className="clipboard-history-close" aria-label={text.close} title={text.close} onClick={() => send('clipboard-history.close')}>
           <Icon name="close" size={14} />
         </button>
       </header>
       <div className="clipboard-history-tools">
+        <div className="clipboard-history-filters clipboard-history-sources" role="group" aria-label={text.source}>
+          {(['local', 'windows'] as const).map(option => <button key={option} aria-pressed={source === option}
+            onClick={() => {
+              if (source === option) return;
+              setSelected(null);
+              requestedPage.current = null;
+              scrollContainer.current?.scrollTo({ top: 0 });
+              send('clipboard-history.source', { source: option });
+            }}>{text[option]}</button>)}
+        </div>
         <label className="clipboard-history-search">
           <Icon name="search" size={15} />
           <input ref={search} type="search" aria-label={text.search} placeholder={text.search} maxLength={512}
@@ -195,8 +212,8 @@ export function ClipboardHistoryView({ state, send }: {
         </div>
         {state.items.length === 0 && !state.error && <div className="clipboard-history-empty" role="status">
           <span className="clipboard-history-mark"><Icon name={query || kind !== 'all' ? 'search' : 'files'} size={20} /></span>
-          <strong>{state.loading || !matches ? text.loading : query || kind !== 'all' ? text.noResults : text.empty}</strong>
-          {matches && !state.loading && !query && kind === 'all' && <p>{text.emptyHint}</p>}
+          <strong>{state.loading || !matches ? text.loading : state.sourceNotice || (query || kind !== 'all' ? text.noResults : text.empty)}</strong>
+          {matches && !state.loading && !state.sourceNotice && source === 'local' && !query && kind === 'all' && <p>{text.emptyHint}</p>}
         </div>}
       </div>
       <footer className="clipboard-history-footer">

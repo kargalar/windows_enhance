@@ -8,14 +8,23 @@ public sealed class WindowEventObserver : IDisposable
 {
     public readonly record struct WindowEvent(uint Kind, IntPtr Window);
     public const uint Foreground = 0x0003;
+    public const uint MinimizeStart = 0x0016;
+    public const uint MinimizeEnd = 0x0017;
     public const uint ObjectDestroy = 0x8001;
     public const uint ObjectShow = 0x8002;
     public const uint ObjectHide = 0x8003;
+    public const uint ObjectStateChange = 0x800A;
     public const uint ObjectLocationChange = 0x800B;
+    public const uint ObjectCloaked = 0x8017;
+    public const uint ObjectUncloaked = 0x8018;
     private readonly WinEventCallback _callback;
     private IntPtr _hook;
 
     public WindowEventObserver(uint firstEvent, uint lastEvent, Action<WindowEvent> onWindow, Action<Exception> onError)
+        : this(firstEvent, lastEvent, onWindow, onError, 0) { }
+
+    public WindowEventObserver(uint firstEvent, uint lastEvent, Action<WindowEvent> onWindow, Action<Exception> onError,
+        uint windowThread)
     {
         ArgumentNullException.ThrowIfNull(onWindow);
         ArgumentNullException.ThrowIfNull(onError);
@@ -25,7 +34,7 @@ public sealed class WindowEventObserver : IDisposable
             try { onWindow(new(kind, window)); }
             catch (Exception exception) { try { onError(exception); } catch { } }
         };
-        _hook = SetWinEventHook(firstEvent, lastEvent, IntPtr.Zero, _callback, 0, 0, 0);
+        _hook = SetWinEventHook(firstEvent, lastEvent, IntPtr.Zero, _callback, 0, windowThread, 0);
         if (_hook == IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error());
     }
 

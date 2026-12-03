@@ -21,7 +21,11 @@ internal static class TaskbarCustomizationChecks
             "Unified taskbar settings have no collisions between registry icon size, visual icon size and tray entries");
         var discovered = ModuleAssembly.GetTypes().Where(type => typeof(ITweakModule).IsAssignableFrom(type) &&
             !type.IsAbstract && type.GetConstructor(Type.EmptyTypes) is not null).ToArray();
-        check(discovered.Length == 1 && discovered[0] == module.GetType(), "Only the unified taskbar module can be discovered by the host");
+        var preferences = (ITweakModule)Activator.CreateInstance(ModuleAssembly.GetType("WinForge.Modules.Taskbar.WindowsTaskbarSettingsModule")!)!;
+        check(discovered.ToHashSet().SetEquals([module.GetType(), preferences.GetType()]),
+            "The host discovers the Windows taskbar preferences and the custom taskbar module");
+        check(preferences.IsPersistent && !preferences.Settings.Select(setting => setting.Key).Intersect(module.Settings.Select(setting => setting.Key)).Any(),
+            "Persistent Windows preferences own distinct keys from the custom taskbar controls");
         check(new[] { "hide-start", "hide-volume", "hide-network", "hide-battery", "hide-microphone", "hide-location", "hide-studio-effects", "hide-recall", "hide-language", "hide-bell", "hide-show-desktop", "show-desktop-width", "dock-animation" }
             .All(key => module.Settings.Any(setting => setting.Key == key)), "The unified panel exposes every requested visibility and dock control");
         TestRules(check);
@@ -224,7 +228,8 @@ internal static class TaskbarCustomizationChecks
         check(store.Enabled.SetEquals(["taskbar", "unrelated"]) && !store.Values.ContainsKey("shell-customization") && !store.Values.ContainsKey("tray-icons"),
             "Legacy enabled modules migrate to one taskbar module while preserving unrelated modules");
         var values = store.For("taskbar");
-        check(values["icon-size"] == "Orta" && values["app-icon-size"] == "32" && values["theme"] == "Cam" && values["hide-start"] == "true" && values["tray-example"] == "false",
+        check(store.For("windows-taskbar-settings")["icon-size"] == "Orta" && !store.Enabled.Contains("windows-taskbar-settings") &&
+              values["app-icon-size"] == "32" && values["theme"] == "Cam" && values["hide-start"] == "true" && values["tray-example"] == "false",
             "Taskbar migration preserves both icon sizes, current-setting precedence and individual tray choices");
         check(values["behavior-enabled"] == "false" && values["design-enabled"] == "true" && values["tray-enabled"] == "true",
             "Migration preserves the independent activation state of each legacy taskbar component");
@@ -355,6 +360,15 @@ internal static class TaskbarCustomizationChecks
 
     internal static void RunBackgroundLive(Action<bool, string> check)
     {
+        var taskbars = new List<IntPtr>();
+        Native.EnumWindows((window, _) =>
+        {
+            if (Native.ClassNameOf(window) is "Shell_TrayWnd" or "Shell_SecondaryTrayWnd")
+                taskbars.Add(window);
+            return true;
+        }, IntPtr.Zero);
+        check(taskbars.Count > 0, "Windows exposes at least one live taskbar");
+
         var module = (ITweakModule)Activator.CreateInstance(ModuleAssembly.GetType("WinForge.Modules.Taskbar.TaskbarModule")!)!;
         var context = new Context();
         context.Settings.Set("behavior-enabled", false);
@@ -371,21 +385,28 @@ internal static class TaskbarCustomizationChecks
             {
                 context.Settings.Set("background-opacity", opacity);
                 module.Apply();
-                try { WaitUntil(() => session.ReadVisualTree().Any(node => node.Name == "BackgroundFill" && node.Fill == fill), "Live background brush " + fill); }
+                try { WaitUntil(() => HasBackgroundOnEveryTaskbar(session.ReadVisualTree(), fill), "Live background brush " + fill); }
                 catch
                 {
                     Console.WriteLine(JsonSerializer.Serialize(new { session.Status, Backgrounds = session.ReadVisualTree().Where(node => node.Name.Contains("Background")) }));
                     throw;
                 }
-                check(session.Status.Errors == 0, $"The live taskbar applies custom color at {opacity} percent background opacity");
+                check(session.Status.Errors == 0, $"All {taskbars.Count} live taskbars apply custom color at {opacity} percent background opacity");
             }
             context.Settings.Set("custom-background", false);
             context.Settings.Set("theme", "Gece");
             module.Apply();
-            WaitUntil(() => session.ReadVisualTree().Any(node => node.Name == "BackgroundFill" && node.Fill == "#F0171B24"), "Theme restoration after custom background");
-            check(session.Status.Errors == 0, "Disabling the live custom background restores the selected theme");
+            WaitUntil(() => HasBackgroundOnEveryTaskbar(session.ReadVisualTree(), "#F0171B24"), "Theme restoration after custom background");
+            check(session.Status.Errors == 0, "Disabling the live custom background restores the selected theme on every taskbar");
         }
         finally { module.Deactivate(); }
+
+        bool HasBackgroundOnEveryTaskbar(IReadOnlyList<ShellVisualNode> tree, string fill) =>
+            taskbars.Count > 0 && taskbars.All(window => Native.GetWindowRect(window, out var bounds) &&
+                tree.Any(node => node.Name == "BackgroundFill" && node.Fill == fill &&
+                    node.ScreenWidth > 0 && node.ScreenHeight > 0 &&
+                    node.ScreenLeft < bounds.Right && node.ScreenLeft + node.ScreenWidth > bounds.Left &&
+                    node.ScreenTop < bounds.Bottom && node.ScreenTop + node.ScreenHeight > bounds.Top));
     }
 
     internal static void RunWidthLive(Action<bool, string> check)

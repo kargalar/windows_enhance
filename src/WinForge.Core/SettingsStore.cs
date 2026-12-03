@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 
 namespace WinForge.Core;
 
@@ -104,6 +105,20 @@ public sealed class SettingsStore : IDisposable
         MigrateTaskbar();
         MigrateCombinedModules();
         MigrateClipboardHistoryShortcut();
+        if (Enabled.Contains("clipboard-history") && For("clipboard-history").TryAdd("__native-shortcut-split", "1"))
+            Enabled.Add("windows-clipboard-history");
+        MigrateWindowsMouseSettings();
+        MigrateWindowsShellShortcuts();
+        SplitWindowsSettings("taskbar", "windows-taskbar-settings", ["behavior-enabled"],
+            ["clock-seconds", "clock-format", "search-mode", "taskview", "widgets", "copilot", "combine-mode", "align",
+             "end-task", "icon-size", "transparency", "accent-taskbar", "show-all-tray", "__original-show-seconds", "__original-short-time",
+             "__original-search", "__original-taskview", "__original-widgets", "__original-copilot", "__original-combine", "__original-align",
+             "__original-end-task", "__original-icon-size", "__original-transparency", "__original-accent-taskbar", "__original-auto-tray"]);
+        SplitWindowsSettings("start-menu", "windows-start-settings", ["cleanup-enabled", "search-enabled"],
+            ["cleanup-enabled", "search-enabled", "recommendations", "new-apps", "recent", "web", "highlights", "suggestions"]);
+        if (SplitWindowsSettings("context-menu", "windows-context-menu-commands", [], ["desktop-items", "folder-items", "file-items"]) &&
+            Enabled.Contains("context-menu") && For("windows-context-menu-commands").Values.Any(value => !string.IsNullOrWhiteSpace(value)))
+            Enabled.Add("windows-context-menu-commands");
         Enabled.Remove("peek-preview");
         Values.Remove("peek-preview");
         Enabled.Remove("keyboard-manager");
@@ -191,6 +206,63 @@ public sealed class SettingsStore : IDisposable
         Merge("mouse", [("mouse-tweaks", "tweaks-enabled"), ("mouse-spotlight", "spotlight-enabled")]);
         Enabled.Remove("mouse-jump");
         Values.Remove("mouse-jump");
+    }
+
+    private void MigrateWindowsMouseSettings()
+    {
+        if (!Values.TryGetValue("mouse", out var mouse) && !Enabled.Contains("mouse")) return;
+        mouse ??= For("mouse");
+        if (mouse.ContainsKey("__windows-settings-split")) return;
+
+        var settings = For("mouse-settings");
+        foreach (var key in new[] { "acceleration", "scroll-lines", "double-click", "keep-when-closed" })
+            if (mouse.Remove(key, out var value)) settings.TryAdd(key, value);
+        if (Enabled.Contains("mouse") && (!mouse.TryGetValue("tweaks-enabled", out var tweaks) || !bool.TryParse(tweaks, out var tweaksEnabled) || tweaksEnabled))
+            Enabled.Add("mouse-settings");
+        if (mouse.TryGetValue("spotlight-enabled", out var spotlight) && bool.TryParse(spotlight, out var spotlightEnabled) && !spotlightEnabled)
+            Enabled.Remove("mouse");
+        mouse.Remove("tweaks-enabled");
+        mouse["__windows-settings-split"] = "1";
+    }
+
+    private void MigrateWindowsShellShortcuts()
+    {
+        if (!Values.TryGetValue("program-shortcuts", out var program) || !program.TryGetValue("rules", out var text) ||
+            Values.TryGetValue("windows-shell-shortcuts", out var shell) && shell.ContainsKey("rules")) return;
+
+        JsonArray? rules;
+        try { rules = JsonNode.Parse(text) as JsonArray; }
+        catch (JsonException) { return; }
+        if (rules is null) return;
+
+        var native = new JsonArray();
+        var managed = new JsonArray();
+        foreach (var rule in rules)
+        {
+            var destination = rule is JsonObject values && values["useWindows"] is JsonValue flag &&
+                flag.TryGetValue<bool>(out var useWindows) && useWindows ? native : managed;
+            destination.Add(rule?.DeepClone());
+        }
+        if (native.Count == 0) return;
+        program["rules"] = managed.ToJsonString();
+        For("windows-shell-shortcuts")["rules"] = native.ToJsonString();
+        if (Enabled.Contains("program-shortcuts")) Enabled.Add("windows-shell-shortcuts");
+    }
+
+    private bool SplitWindowsSettings(string sourceId, string targetId, string[] activationKeys, string[] settingKeys)
+    {
+        if (!Values.TryGetValue(sourceId, out var source) && !Enabled.Contains(sourceId)) return false;
+        source ??= For(sourceId);
+        if (!source.TryAdd("__windows-settings-split", "1")) return false;
+
+        if (Enabled.Contains(sourceId) && activationKeys.Any(key =>
+            !source.TryGetValue(key, out var setting) || !bool.TryParse(setting, out var enabled) || enabled))
+            Enabled.Add(targetId);
+
+        var target = For(targetId);
+        foreach (var key in settingKeys)
+            if (source.Remove(key, out var value)) target.TryAdd(key, value);
+        return true;
     }
 
     private void Merge(string targetId, (string Id, string Toggle)[] sources)

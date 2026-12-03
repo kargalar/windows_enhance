@@ -21,7 +21,7 @@ public sealed class TaskbarModule : ITweakModule, IAsyncTweakModule
 
     private static readonly SettingDescriptor[] ComponentSettings =
     [
-        new() { Key = "behavior-enabled", Label = "Fare ve Windows görev çubuğu ayarları", Section = "Bileşenler", Default = true },
+        new() { Key = "behavior-enabled", Label = "Görev çubuğu fare hareketleri", Section = "Bileşenler", Default = true },
         new() { Key = "design-enabled", Label = "Tasarım, sistem simgeleri ve dock animasyonu", Section = "Bileşenler", Default = true },
         new() { Key = "tray-enabled", Label = "Uygulama tepsisi seçimleri", Section = "Bileşenler", Default = true }
     ];

@@ -13,7 +13,7 @@ namespace WinForge.Modules.Capture;
 
 public sealed class DictationModule : CaptureModuleBase
 {
-    private readonly DictationClient client = new();
+    private readonly DictationClient client = new(idleTimeout: TimeSpan.FromMinutes(10));
     private readonly SpeechBuffer audio = new();
     private readonly DictationShortcutState shortcut = new();
     private readonly HashSet<uint> physicalKeysDown = [];
@@ -52,7 +52,8 @@ public sealed class DictationModule : CaptureModuleBase
                     Description = "Kısa basıp bırakın: başlat/durdur. Basılı tutup bırakın: bırakınca durdurur." },
                 new() { Key = "translation-hotkey", Label = "İngilizce dikte kısayolu", Kind = SettingKind.Text, Default = DictationDefaults.TranslationHotkey,
                     Description = "Konuşmayı çevrimdışı İngilizceye çevirip yazar. Large modeli gerekir. Kısayolu kapatmak için boş bırakın." },
-                new() { Key = "language", Label = "Dil", Kind = SettingKind.Choice, Default = "auto", Options = DictationLanguages.All.Keys.ToArray(), OptionLabels = DictationLanguages.All },
+                new() { Key = "language", Label = "Dil", Kind = SettingKind.Choice, Default = "auto", Options = DictationLanguages.All.Keys.ToArray(),
+                    OptionLabels = DictationLanguages.All, Description = "Aynı cümlede iki dili birlikte kullanıyorsanız Türkçe + İngilizce seçin." },
                 new() { Key = "model", Label = "Model", Kind = SettingKind.Choice, Default = "0", Options = ["0", "1", "2"], OptionLabels = new Dictionary<string, string> { ["0"] = "Turbo", ["1"] = "Large", ["2"] = "Small (hızlı, daha az doğru olabilir)" },
                     Description = "Small CPU'da daha hızlıdır; özellikle özel isim ve teknik kelimelerde daha fazla hata yapabilir." },
                 new() { Key = "output", Label = "Normal dikteyi de İngilizceye çevir (Large kullanır)", Default = false },
@@ -71,7 +72,7 @@ public sealed class DictationModule : CaptureModuleBase
     {
         if (IsActive) return;
         activeStore = Store;
-        try { Register(); base.Activate(); PrepareSelectedModel(); }
+        try { Register(); base.Activate(); }
         catch { Deactivate(); throw; }
     }
     private void Register()
@@ -182,13 +183,7 @@ public sealed class DictationModule : CaptureModuleBase
     }
     public override void Apply()
     {
-        if (IsActive) { Cancel(); Register(); activeStore = Store; PrepareSelectedModel(); }
-    }
-    private void PrepareSelectedModel()
-    {
-        var config = GetConfiguration(translateToEnglish: false);
-        // Missing models are reported when recording starts, not during application startup.
-        if (File.Exists(config.Model)) _ = PrepareModelAsync(config, default);
+        if (IsActive) { Cancel(); Register(); activeStore = Store; }
     }
 
     private DictationConfiguration GetConfiguration(bool translateToEnglish)

@@ -104,6 +104,33 @@ internal static class Program
                 Console.WriteLine($"PASS: {_passed} Start placement checks.");
                 return 0;
             }
+            if (args.Contains("--always-on-top-only"))
+            {
+                FeatureVerificationChecks.TestAlwaysOnTop(TestDirectory, Check);
+                Console.WriteLine($"PASS: {_passed} Always On Top checks.");
+                return 0;
+            }
+            if (args.Contains("--window-tweaks-only"))
+            {
+                var extras = Assembly.LoadFrom(Path.Combine(AppContext.BaseDirectory, "modules", "WinForge.Modules.Extras.dll"));
+                FeatureVerificationChecks.TestWindowTweaks(extras, TestDirectory, Check);
+                Console.WriteLine($"PASS: {_passed} Windows appearance settings checks.");
+                return 0;
+            }
+            if (args.Contains("--mouse-settings-only"))
+            {
+                var extras = Assembly.LoadFrom(Path.Combine(AppContext.BaseDirectory, "modules", "WinForge.Modules.Extras.dll"));
+                FeatureVerificationChecks.TestMouseSettings(extras, TestDirectory, Check);
+                Console.WriteLine($"PASS: {_passed} Windows mouse settings checks.");
+                return 0;
+            }
+            if (args.Contains("--windows-owned-settings-only"))
+            {
+                var extras = Assembly.LoadFrom(Path.Combine(AppContext.BaseDirectory, "modules", "WinForge.Modules.Extras.dll"));
+                FeatureVerificationChecks.TestWindowsOwnedSettings(extras, TestDirectory, Check);
+                Console.WriteLine($"PASS: {_passed} Windows-owned settings checks.");
+                return 0;
+            }
             if (args.Contains("--cursor-taskbar-live"))
             {
                 StartMenuPlacementChecks.RunTaskbarLive(Check);
@@ -153,9 +180,8 @@ internal static class Program
                 Console.WriteLine($"PASS: {_passed} startup responsiveness checks.");
                 return 0;
             }
-            if (args.Contains("--net-speed-only"))
+            if (args.Contains("--net-speed-only") || args.Contains("--net-speed-embedded-live"))
             {
-                NetSpeedVisibilityChecks.Run(Check);
                 var host = CreateHost(Path.Combine(AppContext.BaseDirectory, "modules"), "net-speed");
                 host.Load();
                 var netSpeedModule = host.Modules.Single(module => module.Id == "net-speed");
@@ -163,7 +189,10 @@ internal static class Program
                 Check(netSpeedLayout.Kind == SettingKind.Choice &&
                       netSpeedLayout.Options.Contains("Yan yana") && netSpeedLayout.Options.Contains("Alt alta"),
                     "Network speed indicator offers horizontal and vertical layouts");
-                host.StopAll();
+                if (args.Contains("--net-speed-embedded-live"))
+                    NetSpeedVisibilityChecks.RunEmbeddedLive(host, netSpeedModule, Check);
+                else
+                    NetSpeedVisibilityChecks.Run(host, netSpeedModule, Check);
                 Console.WriteLine($"PASS: {_passed} network speed checks.");
                 return 0;
             }
@@ -230,6 +259,13 @@ internal static class Program
                 var assembly = Assembly.LoadFrom(Path.Combine(AppContext.BaseDirectory, "modules", "WinForge.Modules.Tiling.dll"));
                 TilingInteractionChecks.Run(assembly.GetType("WinForge.Modules.Tiling.TilingModule")!, Check);
                 Console.WriteLine($"PASS: {_passed} tiling interaction checks.");
+                return 0;
+            }
+            if (args.Contains("--mouse-overlay-only"))
+            {
+                var extras = Assembly.LoadFrom(Path.Combine(AppContext.BaseDirectory, "modules", "WinForge.Modules.Extras.dll"));
+                TestCrosshairOverlay(extras);
+                Console.WriteLine($"PASS: {_passed} mouse overlay checks.");
                 return 0;
             }
             if (args.Contains("--dashboard-interface-only"))
@@ -382,6 +418,12 @@ internal static class Program
             {
                 WindowControlParityChecks.Run(Check);
                 Console.WriteLine($"PASS: {_passed} window engine checks.");
+                return 0;
+            }
+            if (args.Contains("--window-input-latency-only"))
+            {
+                WindowControlParityChecks.RunMouseLatency(Check);
+                Console.WriteLine($"PASS: {_passed} window input latency checks.");
                 return 0;
             }
             TestSettings();
@@ -584,7 +626,7 @@ internal static class Program
         Check((bool)areAllZonesOccupied.Invoke(null, [new[] { 1, 2, 1 }])! &&
               !(bool)areAllZonesOccupied.Invoke(null, [new[] { 1, 0, 1 }])! &&
               !(bool)areAllZonesOccupied.Invoke(null, [Array.Empty<int>()])!,
-            "FancyZones detects when every zone is occupied to maximize overflow windows");
+            "FancyZones detects a full grid when dropping a dragged window");
         var maximumGrid = (IReadOnlyList<RECT>)createGridZones.Invoke(null,
             new object[] { new RECT { Left = 0, Top = 0, Right = 1920, Bottom = 1080 }, 99, 99, 99 })!;
         Check(maximumGrid.Count == 24 && maximumGrid.All(zone => zone.Left >= 0 && zone.Top >= 0 && zone.Right <= 1920 && zone.Bottom <= 1080),
@@ -672,7 +714,7 @@ internal static class Program
               displayBrightness.Settings.Single(setting => setting.Key == "brightness-hotkey-step").Default is 5 &&
               displayBrightness.Settings.Single(setting => setting.Key == "brightness-dim-hotkey").Default as string == "Ctrl+Alt+F11" &&
               displayBrightness.Settings.Single(setting => setting.Key == "brightness-brighten-hotkey").Default as string == "Ctrl+Alt+F12",
-            "Power Display exposes its panel, opt-in day/night schedule and cursor-monitor brightness hotkeys");
+            "Power Display exposes its panel, opt-in day/night schedule and brightness hotkeys");
         var parseBrightnessHotkey = displayBrightness.GetType().GetMethod("ParseBrightnessHotkey", BindingFlags.Static | BindingFlags.NonPublic)!;
         var customBrightnessHotkey = ((uint Modifiers, uint VirtualKey, int WheelDirection))parseBrightnessHotkey.Invoke(null, ["Shift+Alt+F8"])!;
         var wheelBrightnessHotkey = ((uint Modifiers, uint VirtualKey, int WheelDirection))parseBrightnessHotkey.Invoke(null, ["Ctrl+Alt+MouseWheelUp"])!;
@@ -693,7 +735,7 @@ internal static class Program
                   (HotkeyModifiers.Control | HotkeyModifiers.Alt, 0x21u),
                   (HotkeyModifiers.Control | HotkeyModifiers.Alt, 0x22u)
               }),
-            "Power Display registers configured brightness hotkeys only when cursor-monitor hotkeys are enabled");
+            "Power Display registers configured brightness hotkeys only when they are enabled");
         host.SetEnabled(displayBrightness, false);
         Check(fakeHotkeys.RegisteredHotkeys.Count == hotkeysBeforeBrightness,
             "Power Display releases both brightness hotkeys when the module is disabled");
@@ -1055,15 +1097,7 @@ internal static class Program
               (int)xButtonNumber.Invoke(null, new object[] { 0x00020000u })! == 2 &&
               (int)xButtonNumber.Invoke(null, new object[] { 0x00030000u })! == 0,
             "Mouse hook recognizes XBUTTON1/XBUTTON2 and ignores invalid side-button identifiers");
-        var crosshairType = mouseSpotlight.GetType().Assembly.GetType("WinForge.Modules.Extras.CrosshairOverlay")!;
-        var crosshairOverlay = (Window)Activator.CreateInstance(crosshairType, nonPublic: true)!;
-        crosshairType.GetMethod("Start")!.Invoke(crosshairOverlay,
-            new object[] { Colors.Yellow, 75, 20, 5, 2, 0 });
-        Pump(crosshairOverlay);
-        Check(crosshairOverlay.IsVisible && Descendants<System.Windows.Shapes.Line>(crosshairOverlay).Any(),
-            "Mouse crosshair overlay renders visible lines and follows the active monitor");
-        crosshairType.GetMethod("Stop")!.Invoke(crosshairOverlay, null);
-        crosshairOverlay.Close();
+        TestCrosshairOverlay(mouseSpotlight.GetType().Assembly);
         Check(!host.Modules.Any(module => module.Id == "mouse-jump"), "Removed mouse jump is not discoverable");
         Check(host.Modules.All(module => module.Id != "peek-preview"), "Removed file preview module is absent from discovery");
         var commandModules = host.Modules.OfType<IAppCommandModule>().Select(module => module.GetType().Name).ToHashSet(StringComparer.Ordinal);
@@ -1406,6 +1440,36 @@ internal static class Program
             if (child is T match) yield return match;
             foreach (var nested in Descendants<T>(child)) yield return nested;
         }
+    }
+
+    private static void TestCrosshairOverlay(Assembly extras)
+    {
+        var type = extras.GetType("WinForge.Modules.Extras.CrosshairOverlay")!;
+        var window = (Window)Activator.CreateInstance(type, nonPublic: true)!;
+        try
+        {
+            type.GetMethod("Start")!.Invoke(window, [Colors.Yellow, 75, 20, 5, 2, 0]);
+            Pump(window);
+            var drawing = VisualTreeHelper.GetDrawing((Visual)window.Content);
+            Native.GetCursorPos(out var cursor);
+            var monitor = DesktopDisplays.ForPoint(cursor).Bounds;
+            Check(window.IsVisible && drawing?.Children.Count > 0 &&
+                  Native.GetWindowRect(new System.Windows.Interop.WindowInteropHelper(window).Handle, out var bounds) && bounds.Equals(monitor),
+                "Mouse crosshair renders lines in a single visual and covers the cursor monitor");
+            var positionRequests = 0;
+            var source = (System.Windows.Interop.HwndSource)PresentationSource.FromVisual(window)!;
+            source.AddHook((IntPtr hwnd, int message, IntPtr wParam, IntPtr lParam, ref bool handled) =>
+            {
+                if (message == 0x0046) positionRequests++;
+                return IntPtr.Zero;
+            });
+            var sample = type.GetMethod("UpdateCursor", BindingFlags.Instance | BindingFlags.NonPublic)!;
+            for (var i = 0; i < 30; i++) sample.Invoke(window, null);
+            Check(positionRequests == 0, "Thirty cursor samples on the same monitor do not reposition the crosshair window");
+            type.GetMethod("Stop")!.Invoke(window, null);
+            Check(!window.IsVisible, "Stopping crosshairs hides the visual immediately");
+        }
+        finally { window.Close(); }
     }
 
     private static void Pump(Window window)

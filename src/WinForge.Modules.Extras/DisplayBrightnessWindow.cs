@@ -18,6 +18,7 @@ internal sealed class DisplayBrightnessWindow
     private readonly DispatcherTimer _applyTimer;
     private readonly IModuleSettings? _settings;
     private readonly IFeatureUiWindow _window;
+    private readonly Action _brightnessMayHaveChanged;
     private List<DisplaySettingsProfile> _profiles;
     private DisplayBrightnessSession? _session;
     private bool _linkLevels = true;
@@ -28,9 +29,10 @@ internal sealed class DisplayBrightnessWindow
     private string _selectedProfileName = "";
     private PendingColorPreset? _confirmColor;
 
-    public DisplayBrightnessWindow(IModuleSettings? settings, IFeatureUiService featureUi)
+    public DisplayBrightnessWindow(IModuleSettings? settings, IFeatureUiService featureUi, Action brightnessMayHaveChanged)
     {
         _settings = settings;
+        _brightnessMayHaveChanged = brightnessMayHaveChanged;
         _profiles = DisplaySettingsProfiles.Load(settings?.GetString("profiles", "[]") ?? "[]");
         _window = featureUi.Open("display-brightness-" + Guid.NewGuid().ToString("N"), "display-brightness",
             "Power Display · Ekran Denetimi",
@@ -275,6 +277,7 @@ internal sealed class DisplayBrightnessWindow
         var succeeded = 0;
         var failed = 0;
         var brightnessRequested = _pendingBrightness.Count;
+        var brightnessMayHaveChanged = brightnessRequested > 0 || _pendingVcpFeatures.Keys.Any(feature => feature.Code is 0x14 or 0x60);
         foreach (var (id, percent) in _pendingBrightness.ToArray())
         {
             if (ApplyBrightness(id, percent)) succeeded++; else failed++;
@@ -294,6 +297,7 @@ internal sealed class DisplayBrightnessWindow
             catch (Exception exception) { _status = $"DDC/CI 0x{code:X2} denetimi uygulanamadı: {exception.Message}"; failed++; }
         }
         _pendingVcpFeatures.Clear();
+        if (brightnessMayHaveChanged) _brightnessMayHaveChanged();
         return (succeeded, failed);
     }
 

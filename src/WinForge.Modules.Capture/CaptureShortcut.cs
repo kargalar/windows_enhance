@@ -1,4 +1,3 @@
-using System.Runtime.InteropServices;
 using System.Windows.Threading;
 using WinForge.Core;
 
@@ -33,33 +32,37 @@ internal sealed record CaptureShortcut(uint Modifiers, uint Key, string Mouse)
         private readonly CaptureShortcut shortcut;
         private readonly Action callback;
         private readonly Dispatcher dispatcher = Dispatcher.CurrentDispatcher;
-        private readonly Native.LowLevelMouseProc hookCallback;
-        private IntPtr hook;
+        private readonly IDisposable? hook;
         private int heldButton;
-        private bool disposed;
+        private volatile bool disposed;
 
         internal MouseBinding(CaptureShortcut shortcut, Action callback, bool installHook = true)
         {
             this.shortcut = shortcut;
             this.callback = callback;
-            hookCallback = Handle;
             if (!installHook) return;
-            hook = Native.SetWindowsHookEx(Native.WH_MOUSE_LL, hookCallback, Native.GetModuleHandle(null), 0);
-            if (hook == IntPtr.Zero) throw new InvalidOperationException("Yakalama için fare kısayolu başlatılamadı.");
+            int[] messages = shortcut.Mouse switch
+            {
+                "mouseleft" => [Native.WM_LBUTTONDOWN, Native.WM_LBUTTONUP],
+                "mouseright" => [Native.WM_RBUTTONDOWN, Native.WM_RBUTTONUP],
+                "mousemiddle" => [Native.WM_MBUTTONDOWN, Native.WM_MBUTTONUP],
+                "mousex1" or "mousex2" => [Native.WM_XBUTTONDOWN, Native.WM_XBUTTONUP],
+                _ => [Native.WM_MOUSEWHEEL]
+            };
+            hook = MouseInputHook.Subscribe(Handle, allowFullscreen: true, messages);
         }
 
-        private IntPtr Handle(int code, IntPtr message, IntPtr data)
+        private bool Handle(int message, MSLLHOOKSTRUCT input)
         {
-            if (code >= 0)
-            {
-                static bool Down(int key) => (Native.GetAsyncKeyState(key) & 0x8000) != 0;
-                var modifiers = (Down(0x12) ? HotkeyModifiers.Alt : 0) |
-                    (Down(0x11) ? HotkeyModifiers.Control : 0) |
-                    (Down(0x10) ? HotkeyModifiers.Shift : 0) |
-                    (Down(0x5B) || Down(0x5C) ? HotkeyModifiers.Win : 0);
-                if (ProcessInput(message.ToInt32(), Marshal.PtrToStructure<MSLLHOOKSTRUCT>(data), modifiers)) return new(1);
-            }
-            return Native.CallNextHookEx(hook, code, message, data);
+            if (disposed || (input.flags & 1) != 0) return false;
+            if (message is Native.WM_LBUTTONUP or Native.WM_RBUTTONUP or Native.WM_MBUTTONUP or Native.WM_XBUTTONUP)
+                return ProcessInput(message, input, 0);
+            static bool Down(int key) => (Native.GetAsyncKeyState(key) & 0x8000) != 0;
+            var modifiers = (Down(0x12) ? HotkeyModifiers.Alt : 0) |
+                (Down(0x11) ? HotkeyModifiers.Control : 0) |
+                (Down(0x10) ? HotkeyModifiers.Shift : 0) |
+                (Down(0x5B) || Down(0x5C) ? HotkeyModifiers.Win : 0);
+            return ProcessInput(message, input, modifiers);
         }
 
         internal bool ProcessInput(int message, MSLLHOOKSTRUCT input, uint modifiers)
@@ -96,9 +99,7 @@ internal sealed record CaptureShortcut(uint Modifiers, uint Key, string Mouse)
         {
             if (disposed) return;
             disposed = true;
-            if (hook != IntPtr.Zero) Native.UnhookWindowsHookEx(hook);
-            hook = IntPtr.Zero;
-            heldButton = 0;
+            hook?.Dispose();
         }
     }
 }

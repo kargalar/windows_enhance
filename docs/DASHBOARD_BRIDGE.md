@@ -17,6 +17,8 @@ Her durum iletisi `protocolVersion:1`, pencere ömrüne ait `sessionId` ve artan
 
 Patch içeriğindeki `modules` yalnız tam değiştirilmesi gereken modüllerdir. Normal durumda `moduleChanges` içindeki `id` ve `changes` kullanılır. Her değişiklik `path` dizisi, `value` ve `remove` bayrağı taşır. Aynı uzunluktaki dizilerde yalnız değişen alanlar adreslenir; dizi uzunluğu değişirse dizi atomik olarak değiştirilir. JSON `null` ataması ile bir alanın kaldırılması farklı işlemlerdir.
 
+Modül kaydındaki `windowsIntegration`, Windows tarafından yürütülen işlevler için `native`, Windows ile WinForge arasında paylaşılan işlevler için `half` değerini taşır. Boş alan veya `null` kartta rozet göstermez. Rozet modülün açık ya da kapalı olmasından bağımsızdır.
+
 Sunucu pencere başına her modülün yalnız son JSON snapshot'ını saklar. Değişiklik sayısı 4096'yı aşarsa tam modül değiştirmeye döner. Değişmeyen simge/metin dizgileri küçük alan düzenlemelerinde yeniden gönderilmez. Panel olayları aynı dispatcher turunda birleştirilir; komut devam ederken gelen olaylar yanıtına katılır. Kayıt bildirimi tek başına bütün panelleri yeniden oluşturmaz.
 
 ### Panel verisini gerektiğinde yükleme

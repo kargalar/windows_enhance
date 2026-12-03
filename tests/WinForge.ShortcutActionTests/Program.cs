@@ -13,6 +13,17 @@ internal static class Program
     {
         try
         {
+            if (args is ["--shell-launch-marker", var marker])
+            {
+                System.IO.File.WriteAllText(marker, "launched by Explorer");
+                return 0;
+            }
+            if (args.Contains("--shell-hotkey-live"))
+            {
+                WindowsShellShortcutChecks(live: true);
+                Console.WriteLine($"PASS: {_checks} live Windows shell shortcut checks.");
+                return 0;
+            }
             if (args.Contains("--native-input-only"))
             {
                 NativeMediaShortcutCheck();
@@ -21,9 +32,10 @@ internal static class Program
             }
             if (args.Contains("--capture-context-only"))
             {
+                _checks += HotkeyConflictChecks.Run();
                 NativeRecordingChecks(); ContextMenuChecks(); PreparedActionsChecks(); QuickSettingsChecks();
                 Check(ActionShortcut.Parse("Alt+XButton1") == new ActionShortcut(1, 0, "mousex1"), "Alt+XButton1 manual alias matches recorded side button");
-                Console.WriteLine($"PASS: {_checks} native recording, context menu and prepared action checks.");
+                Console.WriteLine($"PASS: {_checks} hotkey, recording, context menu and prepared action checks.");
                 return 0;
             }
             Check(ActionShortcut.Parse("ctrl+alt+MouseLeft") == new ActionShortcut(3, 0, "mouseleft"), "Mouse shortcut normalization");
@@ -34,6 +46,7 @@ internal static class Program
             Check(ActionShortcut.Parse("MouseXButton1") == new ActionShortcut(0, 0, "mousex1"), "Bare XButton1 alias accepted");
             Check(ActionShortcut.Parse("MouseX2") == new ActionShortcut(0, 0, "mousex2"), "Bare XButton2 accepted");
             DownloadsShortcutChecks();
+            WindowsShellShortcutChecks(live: false);
             SystemShortcutChecks();
             TranslationChecks();
             NativeRecordingChecks();
@@ -62,7 +75,7 @@ internal static class Program
             Check(!encrypted.Contains(secret) && ShortcutSecret.Unprotect(encrypted) == secret, "DPAPI Unicode round trip");
             Reject(() => ShortcutSecret.Unprotect("invalid"));
 
-            foreach (var module in new ShortcutActionModule[] { new MediaShortcutsModule(), new WindowShortcutsModule(), new SystemShortcutsModule(), new DesktopShortcutsModule(), new TextShortcutsModule(), new ProgramShortcutsModule(), new MonitorShortcutsModule() })
+            foreach (var module in new ShortcutActionModule[] { new MediaShortcutsModule(), new WindowShortcutsModule(), new DesktopShortcutsModule(), new TextShortcutsModule(), new ProgramShortcutsModule(), new MonitorShortcutsModule() })
             {
                 var context = new Context(); module.Initialize(context); module.Activate();
                 Check(context.HotkeyItems.Count == 0, module.Id + " defaults do not intercept existing shortcuts");
@@ -198,7 +211,35 @@ internal static class Program
         var copyPath = JsonSerializer.SerializeToElement(lineReload.GetPanelState(), Json).GetProperty("entries").EnumerateArray().Single(row => row.GetProperty("id").GetString() == "builtin:copy-path");
         Check(copyPath.GetProperty("separatorBefore").GetBoolean() && copyPath.GetProperty("separatorAfter").GetBoolean() && copyPath.GetProperty("contexts").GetProperty("shortcut").GetBoolean(), "Custom separator placement and shortcut overrides survive reload");
         var entries = JsonSerializer.SerializeToElement(panel.GetPanelState(), Json).GetProperty("entries");
-        Check(entries.EnumerateArray().Count(e => e.GetProperty("id").GetString()!.StartsWith("prepared:") && !e.GetProperty("visible").GetBoolean()) == 4, "Optional prepared actions are available and disabled by default");
+        Check(entries.EnumerateArray().Count(e => e.GetProperty("id").GetString()!.StartsWith("prepared:") && !e.GetProperty("visible").GetBoolean()) == 3, "Optional prepared actions are available and disabled by default");
+        const string shortcutId = ContextMenuCatalog.DesktopShortcutId;
+        const string shortcutName = "Kısayolu masaüstüne gönder";
+        var shortcut = entries.EnumerateArray().Single(e => e.GetProperty("id").GetString() == shortcutId);
+        Check(shortcut.GetProperty("name").GetString() == shortcutName && shortcut.GetProperty("identity").GetString() == shortcutId &&
+            shortcut.GetProperty("contexts").EnumerateObject().All(p => p.Value.GetBoolean() == (p.Name is "file" or "folder" or "shortcut" or "application")),
+            "Desktop shortcut action has the new name and defaults to selected filesystem items");
+        var registryRoot = @"Software\WinForge.Tests\PreparedActions\" + Guid.NewGuid().ToString("N");
+        try
+        {
+            var defaults = JsonSerializer.Deserialize<List<ContextMenuRule>>(context.Values["menu-rules"], Json)!;
+            module.ApplyPreparedActions(defaults, registryRoot);
+            foreach (var location in new[] { @"*\shell", @"Directory\shell", @"lnkfile\shell", @"InternetShortcut\shell", @"exefile\shell" })
+            {
+                using var verb = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(registryRoot + @"\" + location + @"\WinForge.Prepared.desktop-shortcut");
+                using var command = verb?.OpenSubKey("command");
+                Check(verb?.GetValue("") as string == shortcutName && (command?.GetValue("") as string)?.EndsWith("--context-desktop-shortcut \"%1\"") == true,
+                    "Desktop shortcut is registered with a quoted path on " + location);
+            }
+        }
+        finally { Microsoft.Win32.Registry.CurrentUser.DeleteSubKeyTree(registryRoot, false); }
+        panel.HandlePanelCommand("save", JsonSerializer.SerializeToElement(new { id = shortcutId, rule = new ContextMenuRule(shortcutId, Name: "Custom name", Visible: false) }, Json));
+        var shortcutReload = new ContextMenuModule(); shortcutReload.Initialize(context);
+        var savedShortcut = JsonSerializer.SerializeToElement(shortcutReload.GetPanelState(), Json).GetProperty("entries").EnumerateArray().Single(e => e.GetProperty("id").GetString() == shortcutId);
+        Check(!savedShortcut.GetProperty("visible").GetBoolean() && savedShortcut.GetProperty("name").GetString() == "Custom name", "Reload preserves saved desktop shortcut preferences");
+        shortcutReload.HandlePanelCommand("reset", JsonSerializer.SerializeToElement(new { id = shortcutId }, Json));
+        var resetShortcut = JsonSerializer.SerializeToElement(shortcutReload.GetPanelState(), Json).GetProperty("entries").EnumerateArray().Single(e => e.GetProperty("id").GetString() == shortcutId);
+        Check(resetShortcut.GetProperty("visible").GetBoolean() && resetShortcut.GetProperty("name").GetString() == shortcutName &&
+            resetShortcut.GetProperty("contexts").GetRawText() == shortcut.GetProperty("contexts").GetRawText(), "Reset restores the desktop shortcut defaults");
         var folderIcon = entries.EnumerateArray().Single(e => e.GetProperty("id").GetString() == "prepared:folder-icon");
         Check(folderIcon.GetProperty("visible").GetBoolean() && folderIcon.GetProperty("contexts").EnumerateObject().All(p => p.Value.GetBoolean() == (p.Name == "folder")), "Folder icon action defaults to folders only");
         var shellLibrary = NativeLibrary.Load("shell32.dll");
@@ -300,36 +341,44 @@ internal static class Program
 
     private static void NativeRecordingChecks()
     {
-        var keyboard = typeof(ShortcutRecorder).GetMethod("Keyboard", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
-        var mouse = typeof(ShortcutRecorder).GetMethod("Mouse", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
-        foreach (var expected in new[] { "Win+D", "Alt+MouseX1" })
+        foreach (var (expected, modifier, trigger) in new (string, uint, uint)[]
+        {
+            ("Win+D", 0x5B, 0x44), ("Alt+MouseX1", 0xA4, 0),
+            ("Ctrl+Escape", 0xA2, 0x1B), ("Alt+Escape", 0xA4, 0x1B), ("", 0, 0x1B)
+        })
         {
             var recorded = new List<string>();
-            using var recorder = new ShortcutRecorder(recorded.Add, false);
-            var pointer = Marshal.AllocHGlobal(128);
-            try
+            using var recorder = new ShortcutRecorder(recorded.Add, allowMouse: true, allowWheel: true, installHooks: false);
+            bool Key(uint key, int message, uint flags = 0) => recorder.ProcessKey(message, new() { vkCode = key, flags = flags });
+            Check(!Key(0x48, Native.WM_KEYDOWN, flags: 0x10), "Injected keyboard input is ignored while recording");
+            Check(!Key(0xA5, Native.WM_SYSKEYUP), "Releases for keys the recorder did not consume pass through");
+            if (modifier != 0)
+                Check(Key(modifier, Native.WM_KEYDOWN), "Recorder consumes modifier before Windows sees it");
+            if (trigger != 0)
             {
-                IntPtr Key(uint key, int message)
-                {
-                    Marshal.StructureToPtr(new KBDLLHOOKSTRUCT { vkCode = key }, pointer, false);
-                    return (IntPtr)keyboard.Invoke(recorder, [0, new IntPtr(message), pointer])!;
-                }
-                Check(Key(expected.StartsWith("Win") ? 0x5Bu : 0xA4u, 0x100) == new IntPtr(1), "Recorder consumes modifier before Windows sees it");
-                if (expected.StartsWith("Win"))
-                {
-                    Check(Key(0x44, 0x100) == new IntPtr(1), "Win+D is consumed instead of reaching desktop");
-                    Key(0x44, 0x100);
-                    Check(Key(0x44, 0x101) == new IntPtr(1), "Recorded key release is consumed");
-                }
-                else
-                {
-                    Marshal.StructureToPtr(new MSLLHOOKSTRUCT { mouseData = 1u << 16 }, pointer, false);
-                    Check((IntPtr)mouse.Invoke(recorder, [0, new IntPtr(0x20B), pointer])! == new IntPtr(1), "Side mouse input is consumed before Explorer navigation");
-                }
-                Check(recorded.SequenceEqual([expected]), "Native recording produces one complete chord: " + expected);
+                Check(Key(trigger, Native.WM_KEYDOWN), "Recorder consumes the trigger key");
+                Check(Key(trigger, Native.WM_KEYDOWN), "Recorder consumes repeats of the trigger key");
+                Check(Key(trigger, Native.WM_KEYUP), "Recorded key release is consumed");
+                Check(!Key(0x4B, Native.WM_KEYDOWN), "Unrelated keys pass through after one chord is captured");
             }
-            finally { Marshal.FreeHGlobal(pointer); }
+            else
+            {
+                Check(!recorder.Mouse(Native.WM_MOUSEWHEEL, default), "Wheel input without a vertical delta is ignored");
+                Check(!recorder.Mouse(Native.WM_XBUTTONDOWN, new() { mouseData = 1u << 16, flags = 1 }), "Injected mouse input is ignored");
+                Check(recorder.Mouse(Native.WM_XBUTTONDOWN, new() { mouseData = 1u << 16 }), "Side mouse input is consumed before Explorer navigation");
+            }
+            Check(recorded.Count == 0, "Recording leaves delivery to the UI dispatcher");
+            Pump();
+            Check(recorded.SequenceEqual([expected]), "Native recording produces one complete chord: " + expected);
         }
+
+        var late = new List<string>();
+        using var canceled = new ShortcutRecorder(late.Add, allowMouse: false, allowWheel: false, installHooks: false);
+        Check(canceled.ProcessKey(Native.WM_KEYDOWN, new() { vkCode = 'A' }), "Recorder queues a captured key");
+        canceled.Dispose();
+        Check(canceled.ProcessKey(Native.WM_KEYUP, new() { vkCode = 'A' }), "Closing a recorder keeps its paired key release consumed");
+        Pump();
+        Check(late.Count == 0, "Closing the recorder cancels the queued result");
     }
 
     private static void ContextMenuChecks()
@@ -379,22 +428,23 @@ internal static class Program
     private static void ContextMenuOwnershipChecks()
     {
         var root = @"Software\WinForge.Tests\ContextMenuOwnership\" + Guid.NewGuid().ToString("N");
-        var flags = System.Reflection.BindingFlags.NonPublic;
-        var apply = typeof(ContextMenuModule).GetMethod("ApplyCustomItems", flags | System.Reflection.BindingFlags.Instance)!;
-        var remove = typeof(ContextMenuModule).GetMethod("RemoveCustomItems", flags | System.Reflection.BindingFlags.Static)!;
+        var module = new WindowsContextMenuCommandsModule(root);
+        var context = new Context();
+        context.Set("desktop-items", "Test item|notepad.exe");
+        module.Initialize(context);
         var preserved = new[] { "WinForge.FileLocksmith", "WinForge.Peek", "WinForge.PowerRename", "WinForge.Prepared.desktop-shortcut", "OtherApp" };
         try
         {
-            using var shell = Microsoft.Win32.Registry.CurrentUser.CreateSubKey(root);
+            using var shell = Microsoft.Win32.Registry.CurrentUser.CreateSubKey(root + @"\Directory\Background\shell");
             foreach (var name in preserved.Append("WinForge.0").Append("WinForge.12"))
             {
                 using var command = shell.CreateSubKey(name + @"\command");
                 command.SetValue(null, "original-command");
             }
-            apply.Invoke(new ContextMenuModule(), [root, "Test item|notepad.exe"]);
+            module.Activate();
             Check(!shell.GetSubKeyNames().Contains("WinForge.12") && shell.GetSubKeyNames().Contains("WinForge.0"),
                 "Custom menu apply replaces previous numbered items");
-            remove.Invoke(null, [root]);
+            module.Deactivate();
             Check(!shell.GetSubKeyNames().Contains("WinForge.0"), "Custom menu cleanup removes its numbered items");
             foreach (var name in preserved)
             {
@@ -511,8 +561,22 @@ internal static class Program
         module.Initialize(context); module.Activate();
         try
         {
-            Check(context.HotkeyItems.Count == 0 && Panel(module).GetProperty("rules").EnumerateArray().All(r => !r.GetProperty("enabled").GetBoolean()), "Power shortcuts start disabled");
-            Check(Panel(module).GetProperty("actions").GetArrayLength() == 2, "Both power actions are available");
+            var rules = Panel(module).GetProperty("rules").Deserialize<List<ShortcutActionRule>>(Json)!;
+            Check(rules.Where(r => r.Action is "shutdown" or "restart").All(r => !r.Enabled), "Power shortcuts start disabled");
+            Check(Panel(module).GetProperty("actions").GetArrayLength() == 4, "Both power and system app actions are available");
+            Check(context.HotkeyItems.Count == 2, "Only the two system app shortcuts start enabled");
+            Check(ActionShortcut.Parse("Ctrl+Escape") == ActionShortcut.Parse("Ctrl+Esc"), "Escape and Esc resolve to the same shortcut");
+            foreach (var (modifiers, executable) in new[] { (HotkeyModifiers.Control, "Taskmgr.exe"), (HotkeyModifiers.Alt, "cmd.exe") })
+            {
+                started.Clear();
+                context.HotkeyItems.Single(item => item.Key == 0x1B && item.Modifiers == modifiers).Callback();
+                var launch = started.Single();
+                Check(launch.FileName == System.IO.Path.Combine(Environment.SystemDirectory, executable) &&
+                    launch.UseShellExecute && launch.ArgumentList.Count == 0, "Escape shortcut opens the expected Windows system app without arguments");
+            }
+            Command(module, "delete", new { id = "task-manager" });
+            Save(module, rules.Single(r => r.Id == "command-prompt") with { Enabled = false });
+            started.Clear();
             Save(module, new("shutdown", "Power off", true, "F23", "shutdown", "ignored", "/f"));
             var shutdown = context.HotkeyItems.Single().Callback;
             shutdown();
@@ -536,6 +600,9 @@ internal static class Program
             try
             {
                 Check(context.HotkeyItems.Single().Key == 0x87, "Power shortcut survives reload");
+                var reloadedRules = Panel(reload).GetProperty("rules").Deserialize<List<ShortcutActionRule>>(Json)!;
+                Check(reloadedRules.All(r => r.Id != "task-manager") && !reloadedRules.Single(r => r.Id == "command-prompt").Enabled,
+                    "Deleted and disabled system app shortcuts stay that way on reload");
                 context.HotkeyItems.Single().Callback();
                 Check(started.Count == 3 && started[2].ArgumentList[0] == "/r", "Reload preserves selected power action");
             }
@@ -543,6 +610,15 @@ internal static class Program
             Reject(() => SystemShortcutsModule.CreatePowerInfo("launch"));
         }
         finally { Command(module, "capture-end", new { }); module.Deactivate(); }
+
+        var existing = new ShortcutActionRule("shutdown", "Existing", true, "Ctrl+Escape", "shutdown");
+        var migratedContext = new Context();
+        migratedContext.Values["rules"] = JsonSerializer.Serialize(new[] { existing }, Json);
+        var migrated = new SystemShortcutsModule(started.Add);
+        migrated.Initialize(migratedContext);
+        var migratedRules = Panel(migrated).GetProperty("rules").Deserialize<List<ShortcutActionRule>>(Json)!;
+        Check(migratedRules.Count == 3 && migratedRules[0] == existing && !migratedRules.Single(r => r.Id == "task-manager").Enabled &&
+            migratedRules.Single(r => r.Id == "command-prompt").Enabled, "Migration preserves a custom Escape binding and adds both app cards without a duplicate");
     }
     private static void Command(ShortcutActionModule m, string action, object data) => m.HandlePanelCommand(action, JsonSerializer.SerializeToElement(data, Json));
     private static JsonElement Panel(ShortcutActionModule m) => JsonSerializer.SerializeToElement(m.GetPanelState(), Json);
@@ -616,6 +692,89 @@ internal static class Program
             module.Deactivate();
             Native.UnhookWindowsHookEx(hook);
             GC.KeepAlive(callback);
+        }
+    }
+
+    private static void WindowsShellShortcutChecks(bool live)
+    {
+        var root = live ? System.IO.Directory.CreateDirectory(System.IO.Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.Programs), $"WinForge Shortcut Check {Guid.NewGuid():N}"))
+            : System.IO.Directory.CreateTempSubdirectory("WinForge-ShellShortcut-");
+        var marker = System.IO.Path.Combine(root.FullName, "marker with spaces.txt");
+        var foreign = System.IO.Path.Combine(root.FullName, "Unmanaged.lnk");
+        var links = new ProgramShellLinks(root.FullName);
+        var module = new WindowsShellShortcutsModule(links);
+        using var nativeHotkeys = new HotkeyService();
+        var context = new Context { NativeHotkeys = new ModuleHotkeyService(nativeHotkeys, "Program shortcuts") };
+        try
+        {
+            if (!live) System.IO.File.WriteAllText(foreign, "keep");
+            module.Initialize(context);
+            module.Activate();
+            Command(module, "add", new { });
+            var rule = Panel(module).GetProperty("rules")[0].Deserialize<ShortcutActionRule>(Json)! with
+            {
+                Name = "Shell shortcut check", Enabled = true, UseWindows = true, Shortcut = "Ctrl+Alt+Shift+Y",
+                Value = Environment.ProcessPath!, Arguments = $"--shell-launch-marker \"{marker}\""
+            };
+            Reject(() => Save(module, rule with { Shortcut = "MouseX1" }));
+            Save(module, rule);
+            string Link() => root.EnumerateFiles("*.lnk").Single(file => file.FullName != foreign).FullName;
+            var original = Link();
+            Check(ProgramShellLinks.ReadHotkey(original) == 0x0759, "Explorer shortcut file contains the Ctrl+Alt+Shift+Y hotkey");
+            Reject(() => nativeHotkeys.Register(7, 'Y', () => { }));
+            module.Apply();
+            Check(Link() == original, "Reapplying an Explorer shortcut preserves its existing file");
+            Reject(() => Save(module, rule with { Value = System.IO.Path.Combine(root.FullName, "missing.exe") }));
+            Check(Link() == original, "A failed target edit preserves the previous Explorer shortcut");
+            if (!live)
+            {
+                const int externalHotkeyId = 731;
+                Check(Native.RegisterHotKey(IntPtr.Zero, externalHotkeyId, 7, 0x87), "External hotkey fixture registered");
+                try { Reject(() => Save(module, rule with { Shortcut = "Ctrl+Alt+Shift+F24" })); }
+                finally { Native.UnregisterHotKey(IntPtr.Zero, externalHotkeyId); }
+                Check(Link() == original, "An external hotkey conflict preserves the previous Explorer shortcut");
+            }
+            module.Shutdown();
+            Check(System.IO.File.Exists(original), "Closing WinForge leaves Explorer's shortcut in place");
+            if (live)
+            {
+                var window = new System.Windows.Window { Title = "WinForge shell shortcut verification", Width = 320, Height = 180, ShowInTaskbar = false };
+                try
+                {
+                    window.Show();
+                    window.Activate();
+                    Pump();
+                    var deadline = Environment.TickCount64 + 10_000;
+                    var registered = false;
+                    while (!System.IO.File.Exists(marker) && Environment.TickCount64 < deadline)
+                    {
+                        if (Native.RegisterHotKey(IntPtr.Zero, 731, 7, 'Y')) Native.UnregisterHotKey(IntPtr.Zero, 731);
+                        else registered = Marshal.GetLastWin32Error() == 1409;
+                        ActionInput.Chord(0x11, 0x12, 0x10, 'Y');
+                        Thread.Sleep(350);
+                        Pump();
+                    }
+                    Check(registered, "Explorer takes ownership of the configured hotkey in the current session");
+                    Check(System.IO.File.Exists(marker), "Explorer runs the shortcut with WinForge bindings shut down");
+                }
+                finally { window.Close(); }
+            }
+
+            module.Activate();
+            Save(module, rule with { Shortcut = "Ctrl+Alt+F9" });
+            Check(!System.IO.File.Exists(original) && ProgramShellLinks.ReadHotkey(Link()) == 0x0678,
+                "Editing a Windows shortcut removes the old .lnk and publishes its replacement");
+            module.Deactivate();
+            Check(root.EnumerateFiles("*.lnk").All(file => file.FullName == foreign) && (live || System.IO.File.Exists(foreign)),
+                "Disabling the module removes only its own .lnk files");
+        }
+        finally
+        {
+            module.Deactivate();
+            System.IO.File.Delete(marker);
+            System.IO.File.Delete(foreign);
+            root.Delete();
         }
     }
     private static void TextExpansionChecks()

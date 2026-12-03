@@ -14,12 +14,16 @@ public sealed record ShellVisualNode(ulong Handle, ulong Parent, string Type, st
     double ScreenLeft, double ScreenTop, double ScreenWidth, double ScreenHeight, double HostHeight = 0,
     bool DockAnimation = false, double DockScale = 1);
 public sealed record ShellDiagnosticsStatus(int Attached, int Elements, int Changes, int Errors, int Restored, uint ProcessId, int AppliedRevision, int LastError, string LastErrorMessage);
+public sealed record ShellNetworkSpeed(string? Download, string? Upload, int FontSize, int Gap, bool Stacked);
 
 /// <summary>Owns the heartbeat and bounded protocol of a WinForge native XAML diagnostics session.</summary>
 public sealed class ShellDiagnosticsSession : IDisposable
 {
     private const int MappingBytes = 1048576;
     private const int PayloadOffset = 1024;
+    private const int NetworkSpeedRevision = 580;
+    private const int NetworkSpeedLength = 584;
+    private const int NetworkSpeedOffset = 588;
     private const int SnapshotOffset = 65536;
     private const uint Magic = 0x57465348;
     private const uint Version = 2;
@@ -32,6 +36,7 @@ public sealed class ShellDiagnosticsSession : IDisposable
     private readonly MemoryMappedViewAccessor _view;
     private readonly Timer _heartbeat;
     private int _revision;
+    private int _networkSpeedRevision;
     private int _cachedSnapshotRevision = -1;
     private ShellVisualNode[] _cachedSnapshot = [];
     private bool _disposed;
@@ -137,6 +142,21 @@ public sealed class ShellDiagnosticsSession : IDisposable
             Thread.MemoryBarrier();
             _view.Write(8, ++_revision);
             return _revision;
+        }
+    }
+
+    internal void SetNetworkSpeed(ShellNetworkSpeed? state)
+    {
+        var payload = state is null ? [] : Encoding.Unicode.GetBytes(JsonSerializer.Serialize(state, JsonOptions));
+        if (payload.Length > PayloadOffset - NetworkSpeedOffset) throw new ArgumentOutOfRangeException(nameof(state));
+        lock (_gate)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            _view.Write(NetworkSpeedRevision, ++_networkSpeedRevision);
+            _view.WriteArray(NetworkSpeedOffset, payload, 0, payload.Length);
+            _view.Write(NetworkSpeedLength, payload.Length / sizeof(char));
+            Thread.MemoryBarrier();
+            _view.Write(NetworkSpeedRevision, ++_networkSpeedRevision);
         }
     }
 

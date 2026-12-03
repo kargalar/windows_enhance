@@ -210,16 +210,29 @@ internal static class DisplayBrightnessSchedule
             System.Globalization.DateTimeStyles.None, out time);
 
     internal static bool TryGetTarget(DateTime localTime, string dayStartText, int dayBrightness,
-        string nightStartText, int nightBrightness, out int brightness)
+        string nightStartText, int nightBrightness, out int brightness) =>
+        TryGetPlan(localTime, dayStartText, dayBrightness, nightStartText, nightBrightness, out brightness, out _);
+
+    internal static bool TryGetPlan(DateTime localTime, string dayStartText, int dayBrightness,
+        string nightStartText, int nightBrightness, out int brightness, out DateTime? nextChange)
     {
         brightness = 0;
+        nextChange = null;
         if (!TryParseTime(dayStartText, out var dayStart) || !TryParseTime(nightStartText, out var nightStart)) return false;
 
+        var now = TimeOnly.FromDateTime(localTime);
         var isDay = dayStart == nightStart ||
                     (dayStart < nightStart
-                        ? TimeOnly.FromDateTime(localTime) >= dayStart && TimeOnly.FromDateTime(localTime) < nightStart
-                        : TimeOnly.FromDateTime(localTime) >= dayStart || TimeOnly.FromDateTime(localTime) < nightStart);
-        brightness = Math.Clamp(isDay ? dayBrightness : nightBrightness, 0, 100);
+                        ? now >= dayStart && now < nightStart
+                        : now >= dayStart || now < nightStart);
+        dayBrightness = Math.Clamp(dayBrightness, 0, 100);
+        nightBrightness = Math.Clamp(nightBrightness, 0, 100);
+        brightness = isDay ? dayBrightness : nightBrightness;
+        if (dayStart != nightStart && dayBrightness != nightBrightness)
+        {
+            var next = localTime.Date.Add((isDay ? nightStart : dayStart).ToTimeSpan());
+            nextChange = next > localTime ? next : next.AddDays(1);
+        }
         return true;
     }
 }
