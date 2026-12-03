@@ -26,6 +26,7 @@ internal static class MouseInputHookChecks
         var samples = new List<double>();
         var callbacks = new List<string>();
         var workerThread = 0;
+        var delivered = 0;
         var notifications = 0;
         bool IsTestInput(MSLLHOOKSTRUCT input) => input.dwExtraInfo == marker;
 
@@ -46,6 +47,7 @@ internal static class MouseInputHookChecks
             callbacks.Add("consumer");
             workerThread = Environment.CurrentManagedThreadId;
             ui.BeginInvoke(new Action(() => notifications++));
+            Interlocked.Increment(ref delivered);
             return true;
         }, Native.WM_MOUSEWHEEL))
         using (MouseInputHook.Subscribe((_, input) =>
@@ -55,17 +57,25 @@ internal static class MouseInputHookChecks
             throw new InvalidOperationException("Intentional subscriber failure");
         }, Native.WM_MOUSEWHEEL))
         {
-            // Keep the installing dispatcher blocked for the full input burst.
-            var burst = Task.Run(() =>
+            var foregroundWatcher = FindForegroundWatcherWindow();
+            var foregroundWatcherThread = Native.GetWindowThreadProcessId(foregroundWatcher, out _);
+            check(foregroundWatcherThread != 0, "The foreground watcher has a display notification window");
+            // Keep the installing dispatcher and foreground watcher blocked during the burst.
+            WithBlockedForegroundWatcher(foregroundWatcher, foregroundWatcherThread, marker, () =>
             {
-                for (var i = 0; i < 32; i++)
+                var burst = Task.Run(() =>
                 {
-                    var started = Stopwatch.GetTimestamp();
-                    SendWheel(marker);
-                    samples.Add(Stopwatch.GetElapsedTime(started).TotalMilliseconds);
-                }
+                    for (var i = 0; i < 32; i++)
+                    {
+                        var started = Stopwatch.GetTimestamp();
+                        SendWheel(marker);
+                        samples.Add(Stopwatch.GetElapsedTime(started).TotalMilliseconds);
+                    }
+                });
+                check(burst.Wait(TimeSpan.FromMilliseconds(750)) &&
+                      SpinWait.SpinUntil(() => Volatile.Read(ref delivered) == 32, TimeSpan.FromMilliseconds(750)),
+                    "Native mouse callbacks complete while foreground monitoring and UI are blocked");
             });
-            check(burst.Wait(TimeSpan.FromSeconds(5)), "Native mouse events finish while the installing UI is blocked");
             check(workerThread != 0 && workerThread != uiThread && notifications == 0,
                 "Native callbacks run on a dedicated thread and UI work waits in the dispatcher queue");
             check(callbacks.SequenceEqual(Enumerable.Range(0, 32).SelectMany(_ => new[] { "newest", "consumer" })),
@@ -105,6 +115,51 @@ internal static class MouseInputHookChecks
         CheckFullscreenRouting(window.Handle, monitor, marker, check);
         samples.Sort();
         Console.WriteLine($"Mouse wheel round trip with UI blocked, 32 events: p95={samples[30]:F2} ms, max={samples[^1]:F2} ms.");
+    }
+
+    private static nint FindForegroundWatcherWindow()
+    {
+        nint window = 0;
+        while ((window = Native.FindWindowEx(0, window, null, "WinForge display changes")) != 0)
+        {
+            Native.GetWindowThreadProcessId(window, out var process);
+            if (process == Environment.ProcessId) return window;
+        }
+        return 0;
+    }
+
+    private static void WithBlockedForegroundWatcher(nint window, uint thread, nint marker, Action whileBlocked)
+    {
+        const int callWindowProc = 4;
+        const int testMessage = 0x8000;
+        using var blocked = new ManualResetEventSlim();
+        using var resume = new ManualResetEvent(false);
+        Native.LowLevelMouseProc callback = (code, wParam, data) =>
+        {
+            // The second field in CWPSTRUCT is the target message's WPARAM.
+            if (code == 0 && Marshal.ReadIntPtr(data, IntPtr.Size) == marker)
+            {
+                blocked.Set();
+                WaitForSingleObject(resume.SafeWaitHandle, 3000);
+            }
+            return Native.CallNextHookEx(0, code, wParam, data);
+        };
+        var hook = Native.SetWindowsHookEx(callWindowProc, callback, 0, thread);
+        if (hook == 0) throw new Win32Exception(Marshal.GetLastWin32Error());
+        var message = Task.Factory.StartNew(() => Native.SendMessageTimeout(window, testMessage, marker, "", Native.SMTO_ABORTIFHUNG, 4000, out _),
+            CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+        try
+        {
+            if (!blocked.Wait(TimeSpan.FromSeconds(3))) throw new TimeoutException("The foreground watcher did not receive the test message.");
+            whileBlocked();
+        }
+        finally
+        {
+            resume.Set();
+            message.GetAwaiter().GetResult();
+            Native.UnhookWindowsHookEx(hook);
+            GC.KeepAlive(callback);
+        }
     }
 
     private static bool Focus(nint window)
@@ -313,4 +368,6 @@ internal static class MouseInputHookChecks
 
     [DllImport("user32.dll")]
     private static extern bool BringWindowToTop(nint window);
+
+    [DllImport("kernel32.dll")] private static extern uint WaitForSingleObject(Microsoft.Win32.SafeHandles.SafeWaitHandle handle, uint milliseconds);
 }

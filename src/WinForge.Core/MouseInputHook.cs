@@ -72,7 +72,6 @@ public static class MouseInputHook
 
     private sealed class MouseInputHookThread
     {
-        private static readonly TimeSpan RecoveryInterval = TimeSpan.FromSeconds(2);
         private readonly TaskCompletionSource<Dispatcher> _ready = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly Native.LowLevelMouseProc _callback;
         private volatile Action? _requestRefresh;
@@ -108,7 +107,7 @@ public static class MouseInputHook
             var subscription = new Subscription(this, callback, messages, allowFullscreen);
             _subscriptions = [subscription, .. _subscriptions]; // Match Windows' newest-first hook order.
             PublishRoutes();
-            if (allowFullscreen && _hook == IntPtr.Zero) _requestRefresh?.Invoke();
+            if (allowFullscreen && _fullscreen) _requestRefresh?.Invoke();
             return subscription;
         }
 
@@ -146,13 +145,14 @@ public static class MouseInputHook
         {
             _routes = BuildRoutes(_subscriptions);
             var normalMessages = 0;
-            _fullscreenMessages = 0;
+            var fullscreenMessages = 0;
             foreach (var subscription in _subscriptions)
             {
                 normalMessages |= subscription.Messages;
-                if (subscription.AllowFullscreen) _fullscreenMessages |= subscription.Messages;
+                if (subscription.AllowFullscreen) fullscreenMessages |= subscription.Messages;
             }
             Volatile.Write(ref _normalMessages, normalMessages);
+            Volatile.Write(ref _fullscreenMessages, fullscreenMessages);
             PublishMessageMask();
         }
 
@@ -169,79 +169,53 @@ public static class MouseInputHook
             // pumping messages and the hook is removed, including failure paths.
             fixed (int* mask = &_messageMask)
             {
+                Dispatcher? foregroundDispatcher = null;
                 try
                 {
                     var dispatcher = Dispatcher.CurrentDispatcher;
                     var maskAddress = (IntPtr)mask;
-                    var recovery = new DispatcherTimer(DispatcherPriority.Background)
+                    var foreground = ForegroundEvents.Start(fullscreen => dispatcher.InvokeAsync(() =>
                     {
-                        Interval = RecoveryInterval
-                    };
-                    var refreshQueued = false;
-                    ForegroundEvents? events = null;
-                    void QueueRefresh()
-                    {
-                        if (!_ready.Task.IsCompletedSuccessfully || refreshQueued || Volatile.Read(ref _stopping) != 0) return;
-                        refreshQueued = true;
-                        dispatcher.InvokeAsync(() =>
-                        {
-                            refreshQueued = false;
-                            Refresh();
-                        }, DispatcherPriority.Input);
-                    }
-                    using var monitored = events = new ForegroundEvents(QueueRefresh);
-                    void Refresh()
-                    {
-                        lock (Gate)
-                        {
-                            if (Volatile.Read(ref _stopping) != 0) return;
-                            var foreground = Native.GetForegroundWindow();
-                            events?.Watch(foreground);
-                            RefreshHook(maskAddress, foreground);
-                        }
-                        // Recover from missed notifications and desktop transitions that temporarily block hook installation.
-                        recovery.Stop();
-                        recovery.Start();
-                    }
+                        UpdateFullscreen(fullscreen);
+                        RefreshHook(maskAddress);
+                    }, DispatcherPriority.Input));
+                    foregroundDispatcher = foreground.Dispatcher;
                     // The caller holds Gate until startup reports success or failure.
-                    var initial = Native.GetForegroundWindow();
-                    monitored.Watch(initial);
-                    RefreshHook(maskAddress, initial, initial: true);
-                    _requestRefresh = () =>
-                    {
-                        if (dispatcher.CheckAccess()) QueueRefresh();
-                        else dispatcher.InvokeAsync(QueueRefresh, DispatcherPriority.Input);
-                    };
-                    recovery.Tick += (_, _) => Refresh();
-                    recovery.Start();
+                    _fullscreen = foreground.Fullscreen;
+                    PublishMessageMask();
+                    if (_fullscreen) PerformanceTrace.Record("input.mouse.fullscreen.entered", 0);
+                    RefreshHook(maskAddress, initial: true);
+                    _requestRefresh = () => dispatcher.InvokeAsync(() => RefreshHook(maskAddress), DispatcherPriority.Input);
                     _ready.TrySetResult(dispatcher);
-                    try { Dispatcher.Run(); }
-                    finally
-                    {
-                        _requestRefresh = null;
-                        recovery.Stop();
-                    }
+                    Dispatcher.Run();
                 }
                 catch (Exception error) { _ready.TrySetException(error); }
                 finally
                 {
                     Unhook();
+                    _requestRefresh = null;
+                    foregroundDispatcher?.BeginInvokeShutdown(DispatcherPriority.Send);
                     GC.KeepAlive(_callback);
                 }
             }
         }
 
-        private void RefreshHook(IntPtr mask, IntPtr foreground, bool initial = false)
+        private void UpdateFullscreen(bool fullscreen)
         {
-            if (Volatile.Read(ref _stopping) != 0) return;
-            var fullscreen = FullscreenActivity.IsFullscreen(foreground);
-            if (fullscreen != _fullscreen)
+            if (fullscreen == _fullscreen) return;
+            lock (Gate)
             {
-                PerformanceTrace.Record(fullscreen ? "input.mouse.fullscreen.entered" : "input.mouse.fullscreen.left", 0);
+                if (Volatile.Read(ref _stopping) != 0) return;
                 _fullscreen = fullscreen;
                 PublishMessageMask();
             }
-            if (fullscreen && _fullscreenMessages == 0)
+            PerformanceTrace.Record(fullscreen ? "input.mouse.fullscreen.entered" : "input.mouse.fullscreen.left", 0);
+        }
+
+        private void RefreshHook(IntPtr mask, bool initial = false)
+        {
+            if (Volatile.Read(ref _stopping) != 0) return;
+            if (_fullscreen && Volatile.Read(ref _fullscreenMessages) == 0)
             {
                 // Keep paired button releases flowing if a module consumed a press
                 // before the foreground application became fullscreen.
@@ -332,22 +306,76 @@ public static class MouseInputHook
 
     private sealed class ForegroundEvents : IDisposable
     {
-        private readonly Action _changed;
+        private static readonly TimeSpan RecoveryInterval = TimeSpan.FromSeconds(2);
+        private readonly Dispatcher _dispatcher = Dispatcher.CurrentDispatcher;
+        private readonly Action<bool> _onFullscreen;
         private readonly WindowEventObserver? _focus;
         private readonly DesktopDisplayChangeObserver? _display;
         private readonly List<WindowEventObserver> _windowEvents = [];
+        private DispatcherOperation? _pending;
+        private bool _fullscreen;
         private IntPtr _window;
         private uint _windowThread;
 
-        internal ForegroundEvents(Action changed)
+        internal static (Dispatcher Dispatcher, bool Fullscreen) Start(Action<bool> onFullscreen)
         {
-            _changed = changed;
-            _focus = TryObserve(WindowEventObserver.Foreground, WindowEventObserver.Foreground, _ => _changed());
-            try { _display = new DesktopDisplayChangeObserver(_changed); }
+            var ready = new TaskCompletionSource<(Dispatcher, bool)>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var thread = new Thread(() =>
+            {
+                try
+                {
+                    // WinEvent delivery, window queries and display broadcasts can back up.
+                    // Windows must be able to reach the low-level mouse hook while these run.
+                    using var events = new ForegroundEvents(onFullscreen);
+                    events._fullscreen = events.ReadFullscreen();
+                    var recovery = new DispatcherTimer(DispatcherPriority.Background) { Interval = RecoveryInterval };
+                    // Recover from missed notifications and retry hook installation after desktop transitions.
+                    recovery.Tick += (_, _) => events.Refresh(retry: true);
+                    recovery.Start();
+                    ready.SetResult((events._dispatcher, events._fullscreen));
+                    try { Dispatcher.Run(); }
+                    finally { recovery.Stop(); }
+                }
+                catch (Exception error)
+                {
+                    if (!ready.TrySetException(error))
+                        PerformanceTrace.Record("input.mouse.foreground.failed", 0, error.GetType().Name);
+                }
+            }) { IsBackground = true, Name = "WinForge mouse foreground watcher" };
+            thread.SetApartmentState(ApartmentState.STA);
+            thread.Start();
+            return ready.Task.GetAwaiter().GetResult();
+        }
+
+        private ForegroundEvents(Action<bool> onFullscreen)
+        {
+            _onFullscreen = onFullscreen;
+            _focus = TryObserve(WindowEventObserver.Foreground, WindowEventObserver.Foreground, _ => QueueRefresh());
+            try { _display = new DesktopDisplayChangeObserver(QueueRefresh); }
             catch (Win32Exception) { /* The recovery timer also checks monitor changes. */ }
         }
 
-        internal void Watch(IntPtr window)
+        private void QueueRefresh()
+        {
+            if (_pending?.Status == DispatcherOperationStatus.Pending) return;
+            _pending = _dispatcher.InvokeAsync(() => Refresh(), DispatcherPriority.Input);
+        }
+
+        private void Refresh(bool retry = false)
+        {
+            var fullscreen = ReadFullscreen();
+            if (retry || fullscreen != _fullscreen) _onFullscreen(fullscreen);
+            _fullscreen = fullscreen;
+        }
+
+        private bool ReadFullscreen()
+        {
+            var foreground = Native.GetForegroundWindow();
+            Watch(foreground);
+            return FullscreenActivity.IsFullscreen(foreground);
+        }
+
+        private void Watch(IntPtr window)
         {
             if (_window == window) return;
             _window = window;
@@ -365,7 +393,7 @@ public static class MouseInputHook
 
         private void ObserveWindow(uint first, uint last)
         {
-            var observer = TryObserve(first, last, change => { if (change.Window == _window) _changed(); }, _windowThread);
+            var observer = TryObserve(first, last, change => { if (change.Window == _window) QueueRefresh(); }, _windowThread);
             if (observer is not null) _windowEvents.Add(observer);
         }
 
