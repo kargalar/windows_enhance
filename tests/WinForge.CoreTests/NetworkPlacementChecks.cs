@@ -13,6 +13,7 @@ internal static class NetworkPlacementChecks
     {
         CheckPlacement(check);
         CheckSampling(check);
+        CheckEmbeddedUpdates(check);
         CheckNativeBadge(check);
     }
 
@@ -54,9 +55,78 @@ internal static class NetworkPlacementChecks
             "Counter resets and long gaps establish a new baseline");
         check(sampler.Observe(new() { ["Ethernet"] = new(100_000, 50_000) }, second * 31) == new NetworkRate(0, 0) &&
             sampler.Observe(new(), second * 32) is null, "An idle adapter reports zero while an unavailable reading reports no value");
+        sampler.Observe(new() { ["Ethernet"] = new(100_000, 50_000) }, second * 33);
+        sampler.Reset();
+        check(sampler.Observe(new() { ["Ethernet"] = new(900_000, 60_000) }, second * 34) is null,
+            "Resuming the indicator establishes a new baseline and ignores traffic while hidden");
         check(RateText.Format(1_250_000, "Mbit/s", CultureInfo.GetCultureInfo("tr-TR")) == new RateText("10,00", "Mbit/s") &&
             RateText.Format(1024d * 1024 * 1024, "Otomatik", CultureInfo.InvariantCulture) == new RateText("1.00", "GB/s"),
             "Network rates use the selected units and number culture");
+    }
+
+    private static void CheckEmbeddedUpdates(Action<bool, string> check)
+    {
+        using var entered = new ManualResetEventSlim();
+        using var resume = new ManualResetEventSlim();
+        var timeout = TimeSpan.FromSeconds(5);
+        var first = new BadgeConnection();
+        var replacement = new BadgeConnection();
+        var hidden = new BadgeConnection();
+        using var badge = new EmbeddedNetworkBadge(new BadgeLog(), processId =>
+        {
+            if (processId == 2) return replacement;
+            entered.Set();
+            if (!resume.Wait(timeout)) throw new TimeoutException("Test connection was not released.");
+            return first.IsConnected ? first : hidden;
+        });
+        var initial = new ShellNetworkSpeed("1.00 KB/s", "2.00 KB/s", 11, 10, false);
+        var latest = initial with { Upload = null, FontSize = 18 };
+        var pending = badge.Update(1, initial);
+        try
+        {
+            check(entered.Wait(timeout), "Embedded badge connects off the caller thread");
+            _ = badge.Update(1, initial with { FontSize = 15 });
+            _ = badge.Update(1, latest);
+        }
+        finally { resume.Set(); }
+        Wait(pending);
+        check(first.Published.SequenceEqual([latest]), "Connecting publishes only the latest requested rate and layout");
+
+        Wait(badge.Update(1, latest));
+        check(first.Published.Count == 1, "An unchanged display does not write a new native revision");
+        Wait(badge.Update(2, latest));
+        check(!first.IsConnected && replacement.Published.SequenceEqual([latest]),
+            "Replacing the Explorer process releases the old connection and republishes the current display");
+
+        entered.Reset();
+        resume.Reset();
+        pending = badge.Update(1, initial);
+        try
+        {
+            check(entered.Wait(timeout), "Embedded badge can reconnect after a process change");
+            _ = badge.Update(0, null);
+        }
+        finally { resume.Set(); }
+        Wait(pending);
+        check(!replacement.IsConnected && !hidden.IsConnected && hidden.Published.Count == 0,
+            "A hide request received during the connection is applied without a later placement tick");
+
+        void Wait(Task operation) => operation.WaitAsync(timeout).GetAwaiter().GetResult();
+    }
+
+    private sealed class BadgeConnection : EmbeddedNetworkBadge.IConnection
+    {
+        public bool IsConnected { get; private set; } = true;
+        public List<ShellNetworkSpeed> Published { get; } = [];
+        public void Publish(ShellNetworkSpeed state) => Published.Add(state);
+        public void Dispose() => IsConnected = false;
+    }
+
+    private sealed class BadgeLog : ILogger
+    {
+        public string Path => "";
+        public void Info(string message) { }
+        public void Error(string message, Exception? exception = null) => Console.Error.WriteLine($"{message} {exception}");
     }
 
     private static void CheckNativeBadge(Action<bool, string> check)

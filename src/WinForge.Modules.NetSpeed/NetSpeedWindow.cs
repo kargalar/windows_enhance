@@ -25,6 +25,9 @@ internal sealed class NetSpeedWindow
     private readonly List<WindowEventObserver> _observers = [];
     private NetworkRate? _rate;
     private (RateText Download, RateText Upload)? _lastText;
+    private ShellNetworkSpeed? _embeddedState;
+    private uint _shellProcessId;
+    private int _sampleGeneration;
     private IntPtr _lastTaskbar;
     private IntPtr _lastTray;
     private int _gap;
@@ -56,6 +59,7 @@ internal sealed class NetSpeedWindow
         _unit = unit.Equals("Mbit/s", StringComparison.OrdinalIgnoreCase) ? "Mbit/s" :
             unit.Equals("MB/s", StringComparison.OrdinalIgnoreCase) ? "MB/s" : "Otomatik";
         _inside = !position.Equals(AboveTaskbar, StringComparison.OrdinalIgnoreCase);
+        var wasEnabled = _enabled;
         _enabled = download || upload;
         _download = download;
         _upload = upload;
@@ -64,7 +68,14 @@ internal sealed class NetSpeedWindow
         _sampleTimer.Interval = TimeSpan.FromMilliseconds(Math.Clamp(intervalMs, 250, 3000));
         _badge.SetLayout(_fontSize, download, upload, _stacked);
         UpdateRate();
-        if (_running) Reposition();
+        RefreshEmbeddedState();
+        if (!_running) return;
+        if (_enabled != wasEnabled)
+        {
+            if (_enabled) StartMonitoring();
+            else StopMonitoring();
+        }
+        Reposition();
     }
 
     internal void Start()
@@ -72,6 +83,13 @@ internal sealed class NetSpeedWindow
         ObjectDisposedException.ThrowIf(_stopped, this);
         if (_running) return;
         _running = true;
+        if (!_enabled) return;
+        StartMonitoring();
+        Reposition();
+    }
+
+    private void StartMonitoring()
+    {
         _badge.RefreshTheme();
         Observe(WindowEventObserver.Foreground, WindowEventObserver.Foreground);
         Observe(WindowEventObserver.ObjectDestroy, WindowEventObserver.ObjectHide);
@@ -80,7 +98,6 @@ internal sealed class NetSpeedWindow
         _subscribed = true;
         _placementTimer.Start();
         _sampleTimer.Start();
-        Reposition();
         _sampleTimer.Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(Sample));
     }
 
@@ -89,17 +106,27 @@ internal sealed class NetSpeedWindow
         if (_stopped) return;
         _stopped = true;
         _running = false;
+        StopMonitoring();
+        _badge.Dispose();
+        _embedded.Dispose();
+    }
+
+    private void StopMonitoring()
+    {
+        _sampleGeneration++;
+        _rate = null;
+        _sampler.Reset();
+        _shellProcessId = 0;
         _sampleTimer.Stop();
         _placementTimer.Stop();
         if (_subscribed) SystemEvents.UserPreferenceChanged -= OnPreferencesChanged;
+        _subscribed = false;
         foreach (var observer in _observers)
         {
             try { observer.Dispose(); }
             catch (Win32Exception error) { _log.Error("Görev çubuğu olayları durdurulamadı.", error); }
         }
         _observers.Clear();
-        _badge.Dispose();
-        _embedded.Dispose();
     }
 
     private void Observe(uint first, uint last)
@@ -110,7 +137,7 @@ internal sealed class NetSpeedWindow
 
     private void OnWindowEvent(WindowEventObserver.WindowEvent change)
     {
-        if (!_running || _placementQueued ||
+        if (!_running || !_enabled || _placementQueued ||
             (change.Kind != WindowEventObserver.Foreground && change.Window != _lastTaskbar && change.Window != _lastTray)) return;
         _placementQueued = true;
         _placementTimer.Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(() =>
@@ -123,20 +150,26 @@ internal sealed class NetSpeedWindow
     private void OnPreferencesChanged(object? sender, UserPreferenceChangedEventArgs args) =>
         _placementTimer.Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(() =>
         {
-            if (_running) _badge.RefreshTheme();
+            if (_running && _enabled) _badge.RefreshTheme();
         }));
 
     private void Reposition()
     {
         if (!_running) return;
-        if (_inside && OperatingSystem.IsWindowsVersionAtLeast(10, 0, 22000))
+        if (_embeddedState is not null)
         {
             _badge.Hide();
-            PublishEmbedded();
+            var taskbarWindow = Native.FindWindow("Shell_TrayWnd", null);
+            _lastTaskbar = taskbarWindow;
+            _lastTray = IntPtr.Zero;
+            _shellProcessId = 0;
+            if (taskbarWindow != IntPtr.Zero) Native.GetWindowThreadProcessId(taskbarWindow, out _shellProcessId);
+            _ = _embedded.Update(_shellProcessId, _embeddedState);
             return;
         }
 
-        _embedded.Update(null);
+        _shellProcessId = 0;
+        _ = _embedded.Update(0, null);
         if (!_enabled || TaskbarIndicatorPlacement.Find() is not { } taskbar)
         {
             _badge.Hide();
@@ -156,36 +189,43 @@ internal sealed class NetSpeedWindow
 
     private async void Sample()
     {
-        if (!_running || _sampling) return;
+        if (!_running || !_enabled || _sampling) return;
         _sampling = true;
+        var generation = _sampleGeneration;
         try
         {
             var (counters, timestamp) = await Task.Run(NetworkRateSampler.Read);
-            if (!_running) return;
+            if (generation != _sampleGeneration) return;
             _rate = _sampler.Observe(counters, timestamp);
-            UpdateRate();
+            if (UpdateRate() && _embeddedState is not null)
+            {
+                RefreshEmbeddedState();
+                _ = _embedded.Update(_shellProcessId, _embeddedState);
+            }
         }
-        finally { _sampling = false; }
+        finally
+        {
+            _sampling = false;
+            if (generation != _sampleGeneration && _running && _enabled) Sample();
+        }
     }
 
-    private void UpdateRate()
+    private bool UpdateRate()
     {
         var culture = CultureInfo.CurrentCulture;
         var display = (RateText.Format(_rate?.Download, _unit, culture), RateText.Format(_rate?.Upload, _unit, culture));
-        if (_lastText == display) return;
+        if (_lastText == display) return false;
         _lastText = display;
         _badge.SetRate(display.Item1, display.Item2);
-        if (_running && _inside && OperatingSystem.IsWindowsVersionAtLeast(10, 0, 22000))
-            PublishEmbedded();
+        return true;
     }
 
-    private void PublishEmbedded()
+    private void RefreshEmbeddedState()
     {
         static string Text(RateText rate) => rate.Unit.Length == 0 ? rate.Value : $"{rate.Value} {rate.Unit}";
-        var state = _enabled && _lastText is { } rates
+        _embeddedState = _enabled && _inside && OperatingSystem.IsWindowsVersionAtLeast(10, 0, 22000) && _lastText is { } rates
             ? new ShellNetworkSpeed(_download ? Text(rates.Download) : null, _upload ? Text(rates.Upload) : null,
                 _fontSize, _gap, _stacked)
             : null;
-        _embedded.Update(state);
     }
 }

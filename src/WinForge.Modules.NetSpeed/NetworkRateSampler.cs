@@ -12,6 +12,12 @@ internal sealed class NetworkRateSampler
     private Dictionary<string, AdapterCounters> _previous = [];
     private long _lastTimestamp;
 
+    internal void Reset()
+    {
+        _previous.Clear();
+        _lastTimestamp = 0;
+    }
+
     internal NetworkRate? Observe(Dictionary<string, AdapterCounters> current, long timestamp)
     {
         var previous = _previous;

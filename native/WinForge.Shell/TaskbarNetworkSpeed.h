@@ -7,10 +7,12 @@ class TaskbarNetworkSpeed {
         TextBlock arrow;
         TextBlock value;
         TextBlock unit;
+        hstring text;
 
         explicit Direction(wchar_t const* symbol) {
             row.Orientation(Orientation::Horizontal);
             row.VerticalAlignment(VerticalAlignment::Center);
+            row.Visibility(Visibility::Collapsed);
             arrow.Text(symbol);
             value.TextAlignment(TextAlignment::Right);
             value.FontWeight(Windows::UI::Text::FontWeights::SemiBold());
@@ -33,13 +35,25 @@ class TaskbarNetworkSpeed {
             row.Height(std::max(16.0, size + 5));
         }
 
-        void SetText(hstring const& text) {
-            auto display = std::wstring_view(text);
+        void SetText(hstring const& next) {
+            if (text == next) return;
+            if (text.empty() != next.empty())
+                row.Visibility(next.empty() ? Visibility::Collapsed : Visibility::Visible);
+            text = next;
+            auto display = std::wstring_view(next);
             auto separator = display.find(L' ');
             value.Text(hstring(display.substr(0, separator)));
             unit.Text(separator == std::wstring_view::npos ? hstring{} : hstring(display.substr(separator + 1)));
-            row.Visibility(display.empty() ? Visibility::Collapsed : Visibility::Visible);
         }
+    };
+
+    struct Layout {
+        double font{};
+        double gap{};
+        bool stacked{};
+        bool bothDirections{};
+
+        bool operator==(Layout const&) const = default;
     };
 
     StackPanel host_;
@@ -52,6 +66,25 @@ class TaskbarNetworkSpeed {
     LONG revision_{-1};
     int palette_{-1};
     double hostHeight_{};
+    Layout layout_{};
+
+    void ApplyLayout(Layout const& layout) {
+        if (layout_ == layout) return;
+        auto [font, gap, stacked, bothDirections] = layout;
+        view_.Margin(Thickness{0, 0, gap, 0});
+        card_.Padding(stacked ? Thickness{8, 2, 8, 2} : Thickness{8, 4, 8, 4});
+        rates_.Orientation(stacked ? Orientation::Vertical : Orientation::Horizontal);
+        divider_.Visibility(bothDirections ? Visibility::Visible : Visibility::Collapsed);
+        divider_.Width(stacked ? std::numeric_limits<double>::quiet_NaN() : 1);
+        divider_.Height(stacked ? 1 : std::max(12.0, font));
+        divider_.VerticalAlignment(VerticalAlignment::Center);
+        divider_.Margin(stacked ? Thickness{1, 0, 1, 0} : Thickness{6, 0, 6, 0});
+        if (layout_.font != font) {
+            download_.SetFont(font);
+            upload_.SetFont(font);
+        }
+        layout_ = layout;
+    }
 
     static SolidColorBrush ColorBrush(uint32_t rgb, uint8_t opacity = 255) {
         return SolidColorBrush(Windows::UI::Color{opacity, static_cast<uint8_t>(rgb >> 16),
@@ -123,19 +156,11 @@ public:
         };
         auto download = readText(L"download");
         auto upload = readText(L"upload");
-        auto stacked = state.GetNamedBoolean(L"stacked") && !download.empty() && !upload.empty();
+        auto bothDirections = !download.empty() && !upload.empty();
+        auto stacked = state.GetNamedBoolean(L"stacked") && bothDirections;
         auto font = std::clamp(state.GetNamedNumber(L"fontSize"), 8.0, 18.0);
         auto gap = std::clamp(state.GetNamedNumber(L"gap"), 0.0, 200.0);
-        view_.Margin(Thickness{0, 0, gap, 0});
-        card_.Padding(stacked ? Thickness{8, 2, 8, 2} : Thickness{8, 4, 8, 4});
-        rates_.Orientation(stacked ? Orientation::Vertical : Orientation::Horizontal);
-        divider_.Visibility(download.empty() || upload.empty() ? Visibility::Collapsed : Visibility::Visible);
-        divider_.Width(stacked ? std::numeric_limits<double>::quiet_NaN() : 1);
-        divider_.Height(stacked ? 1 : std::max(12.0, font));
-        divider_.VerticalAlignment(VerticalAlignment::Center);
-        divider_.Margin(stacked ? Thickness{1, 0, 1, 0} : Thickness{6, 0, 6, 0});
-        download_.SetFont(font);
-        upload_.SetFont(font);
+        ApplyLayout({font, gap, stacked, bothDirections});
         download_.SetText(download);
         upload_.SetText(upload);
         revision_ = revision;

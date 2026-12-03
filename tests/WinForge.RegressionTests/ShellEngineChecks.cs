@@ -134,6 +134,38 @@ internal static class ShellEngineChecks
         replacement.Apply([]);
         WaitUntil(() => ReadWidth(window) == 200, "Replacement broker restores original binding");
         check(replacement.Session.Status.Errors == 0, "Recovered shell consumer applies and restores real XAML properties without errors");
+        VerifyEmbeddedNetworkSpeed(additional, replacement.Session, check);
+    }
+
+    private static void VerifyEmbeddedNetworkSpeed(ShellDiagnosticsBroker.Lease owner, ShellDiagnosticsSession observer,
+        Action<bool, string> check)
+    {
+        var initial = new ShellNetworkSpeed("12.34 MB/s", "56.78 KB/s", 18, 10, true);
+        owner.SetNetworkSpeed(initial);
+        ShellVisualNode? Badge() => observer.ReadVisualTree().SingleOrDefault(node => node.Name == "WinForgeNetworkSpeed");
+        WaitUntil(() => Badge() is { ScreenWidth: > 0, ScreenHeight: > 0 }, "Embedded badge layout");
+        var tree = observer.ReadVisualTree();
+        var badge = tree.Single(node => node.Name == "WinForgeNetworkSpeed");
+        check(tree.Any(node => node.Handle == badge.Parent && node.Name == "SystemTrayFrameGrid") &&
+            tree.Any(node => node.Text == "12.34") && tree.Any(node => node.Text == "56.78"),
+            "Native XAML inserts the network readings inside the fixture tray");
+
+        owner.SetNetworkSpeed(initial with { Download = "98.76 MB/s" });
+        WaitUntil(() => observer.ReadVisualTree().Any(node => node.Text == "98.76"), "Embedded rate refresh");
+        check(Badge() is { } refreshed && refreshed.Handle == badge.Handle &&
+            refreshed.ScreenWidth == badge.ScreenWidth && refreshed.ScreenHeight == badge.ScreenHeight,
+            "A rate-only change reuses the embedded element and keeps its geometry");
+
+        owner.SetNetworkSpeed(initial with { Download = null });
+        WaitUntil(() => observer.ReadVisualTree().Any(node => node.Text == "56.78") &&
+            observer.ReadVisualTree().All(node => node.Text != "98.76"), "Embedded one-direction layout");
+        check(Badge()?.Handle == badge.Handle, "Changing visible directions reuses the embedded element");
+
+        owner.Dispose();
+        WaitUntil(() => observer.ReadVisualTree().Any(node => node.Name == "WinForgeFixtureTrayClock") && Badge() is null,
+            "Embedded badge restoration");
+        check(observer.IsConnected && observer.Status.Errors == 0,
+            "Releasing the badge removes it while preserving the existing tray and shared shell connection");
     }
 
     internal static void Probe(uint processId, string nativeDirectory)
