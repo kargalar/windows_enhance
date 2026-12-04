@@ -1,3 +1,4 @@
+using System.Collections.Immutable;
 using System.Runtime.InteropServices;
 using System.Windows.Threading;
 using WinForge.Core;
@@ -54,8 +55,7 @@ internal static class ActionInput
 internal static class ActionMouseBindings
 {
     private static readonly object Gate = new();
-    private static readonly Dictionary<ActionShortcut, Lease> Bindings = new();
-    private static readonly HashSet<int> Held = new();
+    private static volatile ImmutableDictionary<ActionShortcut, Lease> _bindings = ImmutableDictionary<ActionShortcut, Lease>.Empty;
     private static IDisposable? _hook;
 
     internal static IDisposable Register(ActionShortcut shortcut, Action action)
@@ -63,11 +63,11 @@ internal static class ActionMouseBindings
         var binding = new Lease(shortcut, action, Dispatcher.CurrentDispatcher);
         lock (Gate)
         {
-            if (Bindings.ContainsKey(shortcut)) throw new InvalidOperationException("Fare kısayolu başka bir modülde kullanılıyor.");
-            _hook ??= MouseInputHook.Subscribe(Handle, allowFullscreen: true, Native.WM_LBUTTONDOWN, Native.WM_LBUTTONUP,
-                Native.WM_RBUTTONDOWN, Native.WM_RBUTTONUP, Native.WM_MBUTTONDOWN, Native.WM_MBUTTONUP,
-                Native.WM_XBUTTONDOWN, Native.WM_XBUTTONUP, Native.WM_MOUSEWHEEL);
-            Bindings.Add(shortcut, binding);
+            if (_bindings.ContainsKey(shortcut)) throw new InvalidOperationException("Fare kısayolu başka bir modülde kullanılıyor.");
+            // MouseInputHook owns releases for consumed presses, even after the binding is removed.
+            _hook ??= MouseInputHook.Subscribe(Handle, allowFullscreen: true, Native.WM_LBUTTONDOWN,
+                Native.WM_RBUTTONDOWN, Native.WM_MBUTTONDOWN, Native.WM_XBUTTONDOWN, Native.WM_MOUSEWHEEL);
+            _bindings = _bindings.Add(shortcut, binding);
         }
         return binding;
     }
@@ -76,10 +76,15 @@ internal static class ActionMouseBindings
     {
         private volatile bool _disposed;
 
-        internal void Queue() => dispatcher.BeginInvoke(new Action(() =>
+        internal bool TryQueue()
         {
-            if (!_disposed && !HotkeyService.IsCapturing) action();
-        }));
+            if (_disposed) return false;
+            dispatcher.BeginInvoke(new Action(() =>
+            {
+                if (!_disposed && !HotkeyService.IsCapturing) action();
+            }));
+            return true;
+        }
 
         public void Dispose()
         {
@@ -87,63 +92,31 @@ internal static class ActionMouseBindings
             {
                 if (_disposed) return;
                 _disposed = true;
-                Bindings.Remove(shortcut);
-                Cleanup();
+                _bindings = _bindings.Remove(shortcut);
+                if (!_bindings.IsEmpty) return;
+                _hook?.Dispose();
+                _hook = null;
             }
         }
     }
 
-    private static void Cleanup()
-    {
-        if (Bindings.Count != 0 || Held.Count != 0) return;
-        _hook?.Dispose();
-        _hook = null;
-    }
-
-    private static bool Handle(int message, MSLLHOOKSTRUCT input)
-    {
-        if ((input.flags & 1) != 0) return false;
-        var release = message is Native.WM_LBUTTONUP or Native.WM_RBUTTONUP or Native.WM_MBUTTONUP or Native.WM_XBUTTONUP;
-        return ProcessInput(message, input, release ? 0 : ActionInput.Modifiers);
-    }
+    private static bool Handle(int message, MSLLHOOKSTRUCT input) =>
+        (input.flags & 1) == 0 && ProcessInput(message, input, ActionInput.Modifiers);
 
     internal static bool ProcessInput(int message, MSLLHOOKSTRUCT input, uint modifiers)
     {
-        if ((input.flags & 1) != 0) return false;
-        var xButton = (int)(input.mouseData >> 16);
-        var button = message switch
+        if ((input.flags & 1) != 0 || HotkeyService.IsCapturing) return false;
+        var mouse = message switch
         {
-            Native.WM_LBUTTONDOWN or Native.WM_LBUTTONUP => 1,
-            Native.WM_RBUTTONDOWN or Native.WM_RBUTTONUP => 2,
-            Native.WM_MBUTTONDOWN or Native.WM_MBUTTONUP => 3,
-            Native.WM_XBUTTONDOWN or Native.WM_XBUTTONUP when xButton is 1 or 2 => 3 + xButton,
-            _ => 0
+            Native.WM_LBUTTONDOWN => "mouseleft",
+            Native.WM_RBUTTONDOWN => "mouseright",
+            Native.WM_MBUTTONDOWN => "mousemiddle",
+            Native.WM_XBUTTONDOWN when input.mouseData >> 16 == 1 => "mousex1",
+            Native.WM_XBUTTONDOWN when input.mouseData >> 16 == 2 => "mousex2",
+            Native.WM_MOUSEWHEEL when (short)(input.mouseData >> 16) > 0 => "wheelup",
+            Native.WM_MOUSEWHEEL when (short)(input.mouseData >> 16) < 0 => "wheeldown",
+            _ => ""
         };
-        Lease? binding;
-        lock (Gate)
-        {
-            if (message is Native.WM_LBUTTONUP or Native.WM_RBUTTONUP or Native.WM_MBUTTONUP or Native.WM_XBUTTONUP)
-            {
-                if (!Held.Remove(button)) return false;
-                Cleanup();
-                return true;
-            }
-            if (HotkeyService.IsCapturing) return false;
-            var mouse = message switch
-            {
-                Native.WM_LBUTTONDOWN => "mouseleft",
-                Native.WM_RBUTTONDOWN => "mouseright",
-                Native.WM_MBUTTONDOWN => "mousemiddle",
-                Native.WM_XBUTTONDOWN when button == 4 => "mousex1",
-                Native.WM_XBUTTONDOWN when button == 5 => "mousex2",
-                Native.WM_MOUSEWHEEL when (short)(input.mouseData >> 16) > 0 => "wheelup",
-                Native.WM_MOUSEWHEEL when (short)(input.mouseData >> 16) < 0 => "wheeldown",
-                _ => ""
-            };
-            if (mouse.Length == 0 || !Bindings.TryGetValue(new(modifiers, 0, mouse), out binding)) return false;
-            if (button != 0) Held.Add(button);
-        }
-        binding.Queue();
-        return true;
+        return mouse.Length != 0 && _bindings.TryGetValue(new(modifiers, 0, mouse), out var binding) && binding.TryQueue();
     }
 }

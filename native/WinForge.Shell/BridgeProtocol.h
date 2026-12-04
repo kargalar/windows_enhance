@@ -80,7 +80,7 @@ public:
         auto header = Get();
         if (!Alive()) return false;
         auto first = InterlockedCompareExchange(&header->revision, 0, 0);
-        if ((first & 1) != 0) return false;
+        if (first == revision || (first & 1) != 0) return false;
         auto length = header->payloadCharacters;
         if (length > (SnapshotOffset - PayloadOffset) / sizeof(wchar_t)) return false;
         auto source = reinterpret_cast<wchar_t const*>(static_cast<std::byte const*>(view_) + PayloadOffset);

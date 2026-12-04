@@ -8,8 +8,8 @@
 namespace {
 constexpr wchar_t RuntimeKey[] = L"Software\\WinForge\\ExplorerNavigation\\Runtime";
 constexpr wchar_t FixtureKey[] = L"Software\\WinForge\\ExplorerNavigation\\Fixture";
+constexpr wchar_t TreeProperty[] = L"WinForge.ExplorerNavigation.Tree";
 constexpr UINT_PTR SubclassId = 0x57464E41;
-constexpr UINT_PTR TimerId = 0x57464E42;
 constexpr ULONGLONG LeaseMilliseconds = 6000;
 HMODULE Library{};
 thread_local bool Discovering{};
@@ -70,12 +70,13 @@ bool ReadOptions(Options& value) {
     return live;
 }
 struct TreeState {
-    HWND tree{};
+    HWND tree{}, parent{};
     HFONT originalFont{}, font{};
     COLORREF originalBackground{}, originalText{};
     int originalHeight{}, originalIndent{};
     UINT dpi{};
     Options options;
+    UINT_PTR TimerId() const { return reinterpret_cast<UINT_PTR>(this); }
     int Scale(int value) const { return MulDiv(value, static_cast<int>(GetDpiForWindow(tree)), 96); }
 };
 int ContentLeft(TreeState const* state, HTREEITEM item) {
@@ -199,6 +200,18 @@ LRESULT CALLBACK ParentProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
     if (message == WM_NCDESTROY) RemoveWindowSubclass(window, ParentProc, SubclassId);
     return DefSubclassProc(window, message, wparam, lparam);
 }
+void ReleaseParent(HWND parent) {
+    DWORD_PTR children{};
+    if (!GetWindowSubclass(parent, ParentProc, SubclassId, &children)) return;
+    if (children <= 1) RemoveWindowSubclass(parent, ParentProc, SubclassId);
+    else SetWindowSubclass(parent, ParentProc, SubclassId, children - 1);
+}
+void DetachTree(TreeState const* state) {
+    KillTimer(state->tree, state->TimerId());
+    RemoveWindowSubclass(state->tree, TreeProc, SubclassId);
+    RemovePropW(state->tree, TreeProperty);
+    ReleaseParent(state->parent);
+}
 LRESULT CALLBACK TreeProc(HWND window, UINT message, WPARAM wparam, LPARAM lparam, UINT_PTR, DWORD_PTR reference) {
     auto state = reinterpret_cast<TreeState*>(reference);
     if (message == WM_LBUTTONDOWN || message == WM_LBUTTONUP || message == WM_LBUTTONDBLCLK ||
@@ -229,22 +242,20 @@ LRESULT CALLBACK TreeProc(HWND window, UINT message, WPARAM wparam, LPARAM lpara
         auto const& options = state->options;
         wparam = static_cast<WPARAM>(state->Scale(std::max(options.fontSize + 5, options.icons ? options.icon : 0) + options.vertical * 2));
     }
-    if (message == WM_TIMER && wparam == TimerId) {
+    if (message == WM_TIMER && wparam == state->TimerId()) {
         Options options;
         if (ReadOptions(options)) {
             if (options.revision != state->options.revision || state->dpi != GetDpiForWindow(window)) Apply(state, options);
             else InvalidateRect(window, nullptr, FALSE);
             return 0;
         }
-        KillTimer(window, TimerId);
-        RemoveWindowSubclass(window, TreeProc, SubclassId);
+        DetachTree(state);
         Restore(state);
         delete state;
         return 0;
     }
     if (message == WM_NCDESTROY) {
-        KillTimer(window, TimerId);
-        RemoveWindowSubclass(window, TreeProc, SubclassId);
+        DetachTree(state);
         if (state->font) DeleteObject(state->font);
         delete state;
     }
@@ -262,13 +273,13 @@ BOOL CALLBACK FindTree(HWND window, LPARAM) {
     bool navigation = false;
     for (auto ancestor = parent; ancestor; ancestor = GetParent(ancestor))
         if (ClassIs(ancestor, L"NamespaceTreeControl")) { navigation = true; break; }
-    DWORD_PTR existing{};
-    if (!navigation || GetWindowSubclass(window, TreeProc, SubclassId, &existing)) return TRUE;
+    if (!navigation || GetPropW(window, TreeProperty)) return TRUE;
     Options options;
     if (!ReadOptions(options)) return TRUE;
     auto state = new(std::nothrow) TreeState;
     if (!state) return TRUE;
     state->tree = window;
+    state->parent = parent;
     state->originalFont = reinterpret_cast<HFONT>(SendMessageW(window, WM_GETFONT, 0, 0));
     state->originalHeight = TreeView_GetItemHeight(window);
     state->originalIndent = static_cast<int>(TreeView_GetIndent(window));
@@ -276,18 +287,26 @@ BOOL CALLBACK FindTree(HWND window, LPARAM) {
     state->originalText = TreeView_GetTextColor(window);
     // Callback addresses remain valid even if a parent or queued message outlives the hook.
     HMODULE pinned{};
-    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN, reinterpret_cast<LPCWSTR>(&TreeProc), &pinned);
-    if (!SetWindowSubclass(parent, ParentProc, SubclassId, 0) || !SetWindowSubclass(window, TreeProc, SubclassId, reinterpret_cast<DWORD_PTR>(state))) { delete state; return TRUE; }
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+        reinterpret_cast<LPCWSTR>(&TreeProc), &pinned)) { delete state; return TRUE; }
+    DWORD_PTR children{};
+    GetWindowSubclass(parent, ParentProc, SubclassId, &children);
+    if (!SetWindowSubclass(parent, ParentProc, SubclassId, children + 1)) { delete state; return TRUE; }
+    if (!SetWindowSubclass(window, TreeProc, SubclassId, reinterpret_cast<DWORD_PTR>(state)) ||
+        !SetPropW(window, TreeProperty, reinterpret_cast<HANDLE>(state)) ||
+        !SetTimer(window, state->TimerId(), 1000, nullptr)) {
+        DetachTree(state);
+        delete state;
+        return TRUE;
+    }
     Apply(state, options);
-    SetTimer(window, TimerId, 1000, nullptr);
     return TRUE;
 }
 LRESULT CALLBACK Hook(int code, WPARAM wparam, LPARAM lparam) {
-    // Inspect completed creation, before the control can paint. A desktop hook
-    // also covers Explorer threads/windows that do not exist at activation time.
-    if (code >= 0 && !Discovering && (LocalFixture || IsExplorer())) {
+    // Inspect creation before controls can paint on a watched Explorer thread.
+    if (code >= 0 && !Discovering) {
         auto message = reinterpret_cast<CWPRETSTRUCT const*>(lparam);
-        if (message->message == WM_CREATE || message->message == WM_NULL) {
+        if ((message->message == WM_CREATE || message->message == WM_NULL) && (LocalFixture || IsExplorer())) {
             Discovering = true;
             FindTree(message->hwnd, 0);
             Discovering = false;
@@ -297,10 +316,11 @@ LRESULT CALLBACK Hook(int code, WPARAM wparam, LPARAM lparam) {
 }
 }
 extern "C" __declspec(dllexport) HHOOK WINAPI InstallNavigationHook(DWORD thread) {
+    if (!thread) { SetLastError(ERROR_INVALID_PARAMETER); return nullptr; }
     HMODULE module = Library;
     if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
         reinterpret_cast<LPCWSTR>(&Hook), &module)) return nullptr;
-    LocalFixture = thread != 0;
+    LocalFixture = thread == GetCurrentThreadId();
     return SetWindowsHookExW(WH_CALLWNDPROCRET, Hook, module, thread);
 }
 BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID) { if (reason == DLL_PROCESS_ATTACH) Library = instance; return TRUE; }

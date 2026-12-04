@@ -93,27 +93,28 @@ internal sealed class TaskbarBehaviorEngine : ITweakModule, IAsyncTweakModule
 
     public void Deactivate()
     {
-        RestoreState();
+        RestoreState()?.Dispose();
     }
 
     public Task ActivateAsync() { Activate(); return Task.CompletedTask; }
     public Task ApplyAsync() { Apply(); return Task.CompletedTask; }
 
-    public Task DeactivateAsync() { Deactivate(); return Task.CompletedTask; }
+    public Task DeactivateAsync()
+    {
+        var diagnostics = RestoreState();
+        return diagnostics is null ? Task.CompletedTask : Task.Run(diagnostics.Dispose);
+    }
 
-    private void RestoreState()
+    private ShellDiagnosticsBroker.Lease? RestoreState()
     {
         IsActive = false;
         Interlocked.Increment(ref _activationGeneration);
         _middleButtonCaptured = false;
         Volatile.Write(ref _shellTree, []);
         Interlocked.Exchange(ref _pendingVolumeSteps, 0);
-        var diagnostics = Interlocked.Exchange(ref _diagnostics, null);
-        if (diagnostics is not null) _ = Task.Run(diagnostics.Dispose);
-
         _hook?.Dispose();
         _hook = null;
-
+        return Interlocked.Exchange(ref _diagnostics, null);
     }
 
     public void Apply()

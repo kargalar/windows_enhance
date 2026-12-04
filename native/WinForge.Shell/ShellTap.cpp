@@ -22,6 +22,7 @@
 #include <winrt/Windows.UI.Xaml.Hosting.h>
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <map>
 #include <limits>
@@ -107,6 +108,7 @@ struct UiContext {
     Tap* owner{};
     HWND window{};
     LONG revision{-1};
+    InstanceHandle lastSampled{};
     std::map<InstanceHandle, Node> nodes;
     JsonObject configuration{nullptr};
     JsonObject networkSpeed{nullptr};
@@ -174,8 +176,9 @@ class Tap : public implements<Tap, IObjectWithSite, IVisualTreeServiceCallback2>
             for (auto& [handle, node] : context->nodes) { (void)handle; context->owner->Restore(node); }
             context->nodes.clear();
             context->configuration = nullptr;
-            DestroyWindow(window);
             context->window = nullptr;
+            SetWindowLongPtrW(window, GWLP_USERDATA, 0);
+            DestroyWindow(window);
             return 0;
         }
         if (message == WM_APP + 1 && context) {
@@ -643,8 +646,8 @@ class Tap : public implements<Tap, IObjectWithSite, IVisualTreeServiceCallback2>
         }
         // JSON construction can be costly. Explorer's XAML threads also take
         // mutex_ during visual tree updates and must stay free to process input.
-        JsonArray array;
-        std::size_t serializedCharacters = 2;
+        std::wstring serialized{L"["};
+        std::size_t serializedNodes = 0;
         {
             for (auto const& [handle, entry] : snapshot) {
                 JsonObject node;
@@ -667,15 +670,16 @@ class Tap : public implements<Tap, IObjectWithSite, IVisualTreeServiceCallback2>
                 node.SetNamedValue(L"hostHeight", JsonValue::CreateNumberValue(entry.hostHeight));
                 node.SetNamedValue(L"dockAnimation", JsonValue::CreateBooleanValue(entry.dockAnimation));
                 node.SetNamedValue(L"dockScale", JsonValue::CreateNumberValue(entry.dockScale));
-                auto characters = node.Stringify().size() + 1;
-                if (serializedCharacters + characters >= (MappingBytes - SnapshotOffset) / sizeof(wchar_t)) break;
-                serializedCharacters += characters;
-                array.Append(node);
-                if (array.Size() >= 4096) break;
+                auto text = node.Stringify();
+                if (serialized.size() + text.size() + 2 >= (MappingBytes - SnapshotOffset) / sizeof(wchar_t)) break;
+                if (serializedNodes != 0) serialized.push_back(L',');
+                serialized.append(text.c_str(), text.size());
+                if (++serializedNodes >= 4096) break;
             }
             session_.Get()->elements = static_cast<LONG>(snapshot.size());
         }
-        session_.Snapshot(std::wstring(array.Stringify()));
+        serialized.push_back(L']');
+        session_.Snapshot(serialized);
     }
 
     std::set<HWND> MissingSecondaryTaskbars() {
@@ -758,17 +762,26 @@ public:
                         Sleep(PollMilliseconds);
                     }
                     { std::lock_guard lifetimeLock(self->lifetime_); self->stopped_ = true; }
-                    if (subscribed && FAILED(self->service_->UnadviseVisualTreeChange(self.get()))) self->RecordError();
-                    std::vector<HWND> windows;
+                    std::vector<std::pair<HWND, UiContext*>> windows;
                     { std::lock_guard lock(self->mutex_);
-                        for (auto const& [thread, context] : self->contexts_) { (void)thread; windows.push_back(context->window); }
+                        for (auto const& [thread, context] : self->contexts_) {
+                            (void)thread;
+                            windows.emplace_back(context->window, context.get());
+                        }
                     }
-                    auto closed = true;
-                    for (auto window : windows) {
-                        DWORD_PTR ignored{};
-                        if (!SendMessageTimeoutW(window, WM_APP + 2, 0, 0, SMTO_ABORTIFHUNG, 2000, &ignored)) closed = false;
+                    // A hung shell UI can resume after WinForge has exited. Keep
+                    // the contexts alive until their owning threads restore them.
+                    while (!windows.empty()) {
+                        std::erase_if(windows, [](auto const& target) {
+                            auto [window, context] = target;
+                            if (reinterpret_cast<UiContext*>(GetWindowLongPtrW(window, GWLP_USERDATA)) != context) return true;
+                            DWORD_PTR restored{};
+                            return SendMessageTimeoutW(window, WM_APP + 2, 0, 0, SMTO_ABORTIFHUNG, 1000, &restored) != 0;
+                        });
+                        if (!windows.empty()) Sleep(500);
                     }
-                    if (closed) {
+                    if (subscribed && FAILED(self->service_->UnadviseVisualTreeChange(self.get()))) self->RecordError();
+                    {
                         std::lock_guard lifetimeLock(self->lifetime_);
                         { std::lock_guard stateLock(self->mutex_);
                             self->contexts_.clear(); self->snapshot_.clear(); self->rootWindows_.clear(); self->ignoredHandles_.clear();
@@ -975,10 +988,7 @@ public:
         try {
             std::lock_guard lifetimeLock(lifetime_);
             if (stopped_) return;
-            std::wstring json;
-            LONG revision{};
-            if (!session_.Read(json, revision)) {
-                if (session_.Alive()) return;
+            if (!session_.Alive()) {
                 context.explorerLayouts.clear();
                 for (auto& [handle, node] : context.nodes) { (void)handle; Restore(node); }
                 context.configuration = nullptr;
@@ -987,7 +997,9 @@ public:
                 context.networkSpeedRevision = 0;
                 return;
             }
-            if (revision != context.revision) {
+            std::wstring json;
+            LONG revision = context.revision;
+            if (session_.Read(json, revision)) {
                 auto configuration = JsonObject::Parse(json);
                 context.configuration = configuration;
                 context.revision = revision;
@@ -1040,9 +1052,23 @@ public:
                         }
                     }
                 }
-                UpdateSnapshot(node);
             }
+            RefreshSnapshots(context);
         } catch (...) { RecordError(); }
+    }
+
+    void RefreshSnapshots(UiContext& context) {
+        // Geometry and accessibility queries run on the shell's own input thread.
+        // Spread a large tree across timer ticks, resuming after the last sampled handle.
+        auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(4);
+        auto current = context.lastSampled == 0 ? context.nodes.begin() : context.nodes.upper_bound(context.lastSampled);
+        while (current != context.nodes.end()) {
+            context.lastSampled = current->first;
+            UpdateSnapshot(current->second);
+            ++current;
+            if (std::chrono::steady_clock::now() >= deadline) break;
+        }
+        if (current == context.nodes.end()) context.lastSampled = 0;
     }
 };
 

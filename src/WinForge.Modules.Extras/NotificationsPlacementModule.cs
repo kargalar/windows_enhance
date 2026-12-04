@@ -25,7 +25,7 @@ public sealed class NotificationsPlacementModule : ITweakModule
     private bool _positioning;
     internal const string RuntimeKey = @"Software\WinForge\NotificationsPlacement\Runtime";
     private readonly bool _useNative;
-    private nint _library, _hook;
+    private nint _library;
     private int _lastNativeError;
     private InstallHook? _install;
     private readonly Dictionary<uint, nint> _threadHooks = [];
@@ -107,8 +107,6 @@ public sealed class NotificationsPlacementModule : ITweakModule
         if (_useNative)
         {
             using (var runtime = Microsoft.Win32.Registry.CurrentUser.CreateSubKey(RuntimeKey)) runtime.SetValue("active", 0);
-            if (_hook != 0) UnhookWindowsHookEx(_hook);
-            _hook = 0;
             foreach (var hook in _threadHooks.Values) UnhookWindowsHookEx(hook);
             _threadHooks.Clear();
             WakeNativeWindows();
@@ -170,20 +168,14 @@ public sealed class NotificationsPlacementModule : ITweakModule
             runtime.SetValue("active", 1);
         }
         _lastNativeError = 0;
-        if (_hook == 0)
-        {
-            _install = Marshal.GetDelegateForFunctionPointer<InstallHook>(NativeLibrary.GetExport(_library, "InstallNotificationsHook"));
-            _hook = _install(0);
-            if (_hook == 0) throw new Win32Exception(Marshal.GetLastWin32Error(), "Bildirim yerleşim kancası kurulamadı.");
-        }
+        _install ??= Marshal.GetDelegateForFunctionPointer<InstallHook>(NativeLibrary.GetExport(_library, "InstallNotificationsHook"));
         RefreshNativeThreads();
         WakeNativeWindows();
     }
 
     private void RefreshNativeThreads()
     {
-        // Packaged shell hosts may reject desktop-wide DLL hooks. Install on
-        // their existing GUI threads as well, before a toast HWND is created.
+        // Toasts originate in the shell host; only its GUI threads need the hook.
         var live = new HashSet<uint>();
         foreach (var process in Process.GetProcessesByName("ShellExperienceHost"))
         using (process)

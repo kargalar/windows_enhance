@@ -1,3 +1,5 @@
 LIBRARY WinForge.MouseInput.dll
 EXPORTS
     InstallMouseInputFilter
+    RunMouseInputMessageLoop
+    WakeMouseInputMessageLoop

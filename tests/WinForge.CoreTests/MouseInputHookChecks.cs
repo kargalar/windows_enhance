@@ -26,6 +26,7 @@ internal static class MouseInputHookChecks
         var samples = new List<double>();
         var callbacks = new List<string>();
         var workerThread = 0;
+        Dispatcher? hookDispatcher = null;
         var delivered = 0;
         var notifications = 0;
         bool IsTestInput(MSLLHOOKSTRUCT input) => input.dwExtraInfo == marker;
@@ -46,6 +47,7 @@ internal static class MouseInputHookChecks
             if (!IsTestInput(input)) return false;
             callbacks.Add("consumer");
             workerThread = Environment.CurrentManagedThreadId;
+            hookDispatcher = Dispatcher.FromThread(Thread.CurrentThread);
             ui.BeginInvoke(new Action(() => notifications++));
             Interlocked.Increment(ref delivered);
             return true;
@@ -78,6 +80,7 @@ internal static class MouseInputHookChecks
             });
             check(workerThread != 0 && workerThread != uiThread && notifications == 0,
                 "Native callbacks run on a dedicated thread and UI work waits in the dispatcher queue");
+            check(hookDispatcher is null, "The system-wide mouse hook pumps native messages without a WPF dispatcher");
             check(callbacks.SequenceEqual(Enumerable.Range(0, 32).SelectMany(_ => new[] { "newest", "consumer" })),
                 "Message filtering, newest-first order, fault isolation and input suppression work under load");
         }
@@ -96,10 +99,12 @@ internal static class MouseInputHookChecks
         check(Task.Run(() => SendWheel(marker)).Wait(TimeSpan.FromSeconds(5)) && callbacks[^1] == "restarted",
             "The native hook restarts after the last registration is disposed");
         var movements = 0;
+        Thread? motionThread = null;
         using var motion = MouseInputHook.Subscribe((_, input) =>
         {
             if (!IsTestInput(input)) return false;
             movements++;
+            motionThread = Thread.CurrentThread;
             return true;
         }, Native.WM_MOUSEMOVE);
         var moveBurst = Task.Run(() =>
@@ -111,6 +116,7 @@ internal static class MouseInputHookChecks
         CheckNativeRouting(ui, marker, check);
         motion.Dispose();
         fresh.Dispose();
+        check(motionThread?.Join(TimeSpan.FromSeconds(1)) == true, "The native message loop exits promptly after the last subscription is removed");
         CheckButtonOwnership(marker, check);
         CheckFullscreenRouting(window.Handle, monitor, marker, check);
         samples.Sort();
@@ -214,6 +220,13 @@ internal static class MouseInputHookChecks
         {
             Button(false);
             check(ownerReleases == 1 && laterReleases == 0, "A consumed release stays paired after its shortcut is removed");
+            using (MouseInputHook.Subscribe((_, input) => input.dwExtraInfo == marker,
+                allowFullscreen: true, Native.WM_XBUTTONDOWN))
+            {
+                Button(true);
+                Button(false);
+                check(laterReleases == 0, "A press-only shortcut still owns its paired release");
+            }
             Button(false);
             check(laterReleases == 1, "An unpaired release follows the normal subscription order");
         }
@@ -247,8 +260,15 @@ internal static class MouseInputHookChecks
 
         check(ResizeWindow(2) && WaitForWheel((desktopEvents, shortcutEvents) => desktopEvents > 0 && shortcutEvents > 0),
             "A Windows resize event resumes desktop observers before the recovery interval");
-        check(ResizeWindow(1) && WaitForWheel((desktopEvents, shortcutEvents) => desktopEvents == 0 && shortcutEvents > 0),
-            "A Windows resize event pauses only desktop observers before the recovery interval");
+        // Subscription updates hold this lock. A fullscreen transition must not
+        // stop the message loop that Windows calls for every mouse event.
+        var registrationGate = typeof(MouseInputHook).GetField("Gate",
+            System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!.GetValue(null)!;
+        lock (registrationGate)
+        {
+            check(ResizeWindow(1) && WaitForWheel((desktopEvents, shortcutEvents) => desktopEvents == 0 && shortcutEvents > 0),
+                "Fullscreen routing and mouse delivery continue while subscription updates are locked");
+        }
 
         using var other = new HwndSource(new HwndSourceParameters("WinForge mouse focus fixture")
         {

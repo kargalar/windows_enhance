@@ -81,11 +81,13 @@ internal static class ShellEngineChecks
             var view = (System.IO.MemoryMappedFiles.MemoryMappedViewAccessor)typeof(ShellDiagnosticsSession)
                 .GetField("_view", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(session)!;
             const int heartbeatOffset = 16;
+            check(SendMessageTimeout(window, 0x040C, IntPtr.Zero, IntPtr.Zero, 2, 1000, out var blocked) != IntPtr.Zero && blocked != IntPtr.Zero,
+                "Fixture shell UI stops pumping during native session shutdown");
             view.Write(heartbeatOffset, 0UL);
+            WaitUntil(() => !session.IsConnected, "Native cleanup retries once the shell UI responds again");
             WaitUntil(() => ReadWidth(window) == 160, "Shell heartbeat restoration");
             WaitUntil(() => ReadOriginalTransform(window), "Dock watchdog restoration");
             check(true, "Heartbeat loss restores the exact preexisting transform and transform origin without managed cleanup");
-            WaitUntil(() => !session.IsConnected, "Native session cleanup acknowledgement after heartbeat loss");
             check(!session.IsConnected, "Loss of the owner heartbeat restores XAML properties while the active style payload remains unchanged and managed disposal has not run");
             session.Dispose();
             SetBoundWidth(window, 180);

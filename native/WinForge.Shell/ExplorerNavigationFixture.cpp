@@ -67,6 +67,7 @@ int wmain(int argc, wchar_t** argv) {
         Require(RegisterClassW(&wc) != 0, "Namespace fixture registration failed.");
         INITCOMMONCONTROLSEX controls{sizeof(controls), ICC_TREEVIEW_CLASSES}; InitCommonControlsEx(&controls);
         auto window = CreateWindowW(wc.lpszClassName, L"WinForge navigation fixture", WS_OVERLAPPEDWINDOW, 0, 0, 400, 400, nullptr, nullptr, wc.hInstance, nullptr);
+        auto originalParentProc = GetWindowLongPtrW(window, GWLP_WNDPROC);
         auto tree = CreateWindowW(WC_TREEVIEWW, L"", WS_CHILD | WS_VISIBLE | TVS_HASBUTTONS | TVS_LINESATROOT, 0, 0, 300, 300, window, nullptr, wc.hInstance, nullptr);
         Require(tree != nullptr, "Tree fixture creation failed.");
         auto originalHeight = TreeView_GetItemHeight(tree);
@@ -81,6 +82,7 @@ int wmain(int argc, wchar_t** argv) {
         auto library = LoadLibraryW(argv[1]); Require(library != nullptr, "Navigation DLL load failed.");
         auto install = reinterpret_cast<HHOOK(WINAPI*)(DWORD)>(GetProcAddress(library, "InstallNavigationHook"));
         Require(install != nullptr, "Hook export missing.");
+        Require(install(0) == nullptr && GetLastError() == ERROR_INVALID_PARAMETER, "The navigation hook allowed desktop-wide interception.");
         auto hook = install(GetCurrentThreadId()); Require(hook != nullptr, "Hook installation failed.");
         SendMessageW(tree, WM_NULL, 0, 0);
         // This control did not exist when the hook was installed. Its completed
@@ -88,6 +90,7 @@ int wmain(int argc, wchar_t** argv) {
         auto freshTree = CreateWindowW(WC_TREEVIEWW, L"", WS_CHILD | WS_VISIBLE, 0, 0, 100, 100, window, nullptr, wc.hInstance, nullptr);
         Require(TreeView_GetBkColor(freshTree) == RGB(12,34,56), "A new navigation tree retained the default style until a later frame.");
         DestroyWindow(freshTree);
+        Require(GetWindowLongPtrW(window, GWLP_WNDPROC) != originalParentProc, "Destroying one tree detached the shared parent too early.");
         auto dpi = GetDpiForWindow(tree);
         Require(TreeView_GetItemHeight(tree) >= MulDiv(40, static_cast<int>(dpi), 96), "Vertical padding/font size not applied.");
         Require(TreeView_GetIndent(tree) == static_cast<UINT>(MulDiv(31, static_cast<int>(dpi), 96)), "Indent not applied.");
@@ -145,11 +148,14 @@ int wmain(int argc, wchar_t** argv) {
         registry.Number(L"active", 0); Pump(1200);
         Require(TreeView_GetItemHeight(tree) == originalHeight && TreeView_GetIndent(tree) == originalIndent &&
             TreeView_GetBkColor(tree) == originalBackground && SendMessageW(tree, WM_GETFONT, 0, 0) == originalFont, "Original style was not restored.");
+        Require(GetWindowLongPtrW(window, GWLP_WNDPROC) == originalParentProc && !GetPropW(tree, L"WinForge.ExplorerNavigation.Tree"),
+            "Disabling navigation left callbacks attached to existing Explorer controls.");
         registry.Number(L"active", 1); registry.Heartbeat(GetTickCount64());
         SendMessageW(tree, WM_NULL, 0, 0);
         Require(TreeView_GetBkColor(tree) == RGB(12,34,56), "Style could not be reattached.");
         registry.Heartbeat(GetTickCount64() - 10000); Pump(1200);
         Require(TreeView_GetBkColor(tree) == originalBackground, "Expired owner heartbeat did not restore Explorer.");
+        Require(GetWindowLongPtrW(window, GWLP_WNDPROC) == originalParentProc, "Owner timeout left the parent callback installed.");
         UnhookWindowsHookEx(hook); DestroyWindow(window);
         std::puts("PASS: native navigation layout, custom background/text rendering, disable/restore, reattach and owner crash recovery.");
         return 0;

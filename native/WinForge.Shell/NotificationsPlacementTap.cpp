@@ -172,7 +172,8 @@ LRESULT CALLBACK ToastProc(HWND window, UINT message, WPARAM wparam, LPARAM lpar
 catch (...) { Report(ERROR_INVALID_DATA); return DefSubclassProc(window, message, wparam, lparam); }
 void Attach(HWND window) {
     DWORD_PTR existing{};
-    if (!IsToast(window) || GetPropW(window, ObserverProperty) || GetWindowSubclass(window, ToastProc, SubclassId, &existing)) return;
+    if (!IsToast(window) || GetPropW(window, ObserverProperty) || GetPropW(window, NativeProperty) ||
+        GetWindowSubclass(window, ToastProc, SubclassId, &existing)) return;
     Options options;
     if (!ReadOptions(options)) return;
     auto state = new(std::nothrow) State;
@@ -206,6 +207,7 @@ LRESULT CALLBACK Hook(int code, WPARAM wparam, LPARAM lparam) try {
 catch (...) { Discovering = false; Report(ERROR_INVALID_DATA); return CallNextHookEx(nullptr, code, wparam, lparam); }
 }
 extern "C" __declspec(dllexport) HHOOK WINAPI InstallNotificationsHook(DWORD thread) {
+    if (!thread) { SetLastError(ERROR_INVALID_PARAMETER); return nullptr; }
     return SetWindowsHookExW(WH_CALLWNDPROCRET, Hook, Library, thread);
 }
 extern "C" __declspec(dllexport) HHOOK WINAPI InstallNotificationsFixtureHook(DWORD thread) {

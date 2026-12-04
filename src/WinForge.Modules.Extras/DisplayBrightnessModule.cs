@@ -166,14 +166,14 @@ public sealed class DisplayBrightnessModule : ITweakModule
 
     private void OnDisplaySettingsChanged(object? sender, EventArgs e)
     {
-        _brightnessWorker?.Invalidate(_shortcutsRegistered);
+        _brightnessWorker?.Invalidate(prepare: false);
         QueueScheduleRefresh(displayChanged: true);
     }
 
     private void OnPowerModeChanged(object? sender, Microsoft.Win32.PowerModeChangedEventArgs e)
     {
         if (e.Mode != Microsoft.Win32.PowerModes.Resume) return;
-        _brightnessWorker?.Invalidate(_shortcutsRegistered);
+        _brightnessWorker?.Invalidate(prepare: false);
         QueueScheduleRefresh();
     }
 
@@ -218,15 +218,19 @@ public sealed class DisplayBrightnessModule : ITweakModule
             RegisterBrightnessShortcut(brightenHotkey, 1);
             if (dimHotkey.WheelDirection != 0 || brightenHotkey.WheelDirection != 0)
             {
-                _brightnessMouseHook = new GlobalMouseHook
+                var mouseHook = new GlobalMouseHook();
+                var dispatcher = _dispatcher!;
+                // A matching wheel event must never wait for the brightness worker's queue lock.
+                void QueueWheelAdjustment(int direction) => dispatcher.BeginInvoke(DispatcherPriority.Input, new Action(() =>
                 {
-                    EventFilter = input => input.Message == Native.WM_MOUSEWHEEL && _shortcutsRegistered &&
-                        HandleBrightnessWheel(input, GetPressedHotkeyModifiers(), dimHotkey, brightenHotkey, QueueBrightnessAdjustment)
-                };
-                _brightnessMouseHook.Install(allowFullscreen: true, Native.WM_MOUSEWHEEL);
+                    if (ReferenceEquals(_brightnessMouseHook, mouseHook)) QueueBrightnessAdjustment(direction);
+                }));
+                mouseHook.EventFilter = input => _shortcutsRegistered &&
+                    HandleBrightnessWheel(input, GetPressedHotkeyModifiers(), dimHotkey, brightenHotkey, QueueWheelAdjustment);
+                _brightnessMouseHook = mouseHook;
+                mouseHook.Install(allowFullscreen: true, Native.WM_MOUSEWHEEL);
             }
             _shortcutsRegistered = true;
-            if (!wasRegistered) _brightnessWorker?.Invalidate(prepare: true);
         }
         catch (Exception exception)
         {

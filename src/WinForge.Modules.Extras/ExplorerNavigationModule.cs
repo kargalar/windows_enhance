@@ -4,7 +4,6 @@ using System.Globalization;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
-using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using System.Windows.Threading;
@@ -29,9 +28,11 @@ public sealed class ExplorerNavigationModule : ITweakModule
         ("libraries", "Kitaplıklar", "{031E4825-7B94-4dc3-B131-E946B44C8DD5}"),
         ("network", "Ağ", "{F02C1A0D-BE21-4350-88B0-7367FC96EF3C}")
     ];
-    private nint _hook;
+    private readonly Dictionary<uint, nint> _hooks = [];
     private IModuleContext? _context;
     private DispatcherTimer? _timer;
+    private WindowEventObserver? _windowObserver;
+    private DispatcherOperation? _pendingRefresh;
     private InstallHook? _install;
     private nint _library;
     private string? _error;
@@ -106,6 +107,7 @@ public sealed class ExplorerNavigationModule : ITweakModule
         try
         {
             Apply();
+            _windowObserver = new(WindowEventObserver.ObjectShow, WindowEventObserver.ObjectShow, OnWindowShown, ReportHookError);
             _timer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(2) };
             _timer.Tick += OnTick;
             _timer.Start();
@@ -204,15 +206,21 @@ public sealed class ExplorerNavigationModule : ITweakModule
 
     public void Deactivate()
     {
+        IsActive = false;
         _timer?.Stop();
         if (_timer is not null) _timer.Tick -= OnTick;
         _timer = null;
-        Reg.WriteDword(RuntimeKey, "active", 0);
-        if (_hook != 0) UnhookWindowsHookEx(_hook);
-        _hook = 0;
+        _pendingRefresh?.Abort();
+        _pendingRefresh = null;
+        try { Reg.WriteDword(RuntimeKey, "active", 0); }
+        finally
+        {
+            UnhookAll();
+            try { _windowObserver?.Dispose(); }
+            finally { _windowObserver = null; }
+        }
         foreach (var original in ReadOriginals()) Restore(original);
         _context!.Settings.Set(BackupSetting, null);
-        IsActive = false;
         Reg.Broadcast("ShellState");
         // The DLL is deliberately kept mapped: Explorer may still be returning through a hook.
     }
@@ -238,59 +246,88 @@ public sealed class ExplorerNavigationModule : ITweakModule
         {
             using var runtime = Registry.CurrentUser.CreateSubKey(RuntimeKey);
             runtime.SetValue("heartbeat", Environment.TickCount64, RegistryValueKind.QWord);
+            RefreshHooks();
         }
-        catch (Exception error) { _error = "Sol panel bağlantısı: " + error.Message; _context?.Log.Error(_error, error); }
+        catch (Exception error) { ReportHookError(error); }
     }
+
+    private void OnWindowShown(WindowEventObserver.WindowEvent change)
+    {
+        if (_timer is not { } timer || _pendingRefresh?.Status == DispatcherOperationStatus.Pending ||
+            Native.ClassNameOf(change.Window) is not ("CabinetWClass" or "ExploreWClass")) return;
+        _pendingRefresh = timer.Dispatcher.InvokeAsync(() =>
+        {
+            if (!IsActive) return;
+            try { RefreshHooks(); }
+            catch (Exception error) { ReportHookError(error); }
+        }, DispatcherPriority.Background);
+    }
+
+    private void ReportHookError(Exception error)
+    {
+        var message = "Sol panel bağlantısı: " + error.Message;
+        if (_error == message) return;
+        _error = message;
+        _context?.Log.Error(message, error);
+    }
+
+    private void UnhookAll()
+    {
+        foreach (var hook in _hooks.Values) Native.UnhookWindowsHookEx(hook);
+        _hooks.Clear();
+    }
+
     private void RefreshHooks()
     {
         if (_install is null || !_context!.Settings.GetBool("style-enabled", true))
         {
-            if (_hook != 0) UnhookWindowsHookEx(_hook);
-            _hook = 0;
+            UnhookAll();
             return;
-        }
-        if (_hook == 0)
-        {
-            _hook = _install(0);
-            if (_hook == 0) throw new Win32Exception(Marshal.GetLastWin32Error(), "Explorer gezinme kancası kurulamadı.");
         }
         var explorerProcesses = new HashSet<uint>();
         foreach (var process in Process.GetProcessesByName("explorer"))
         {
             using (process) explorerProcesses.Add((uint)process.Id);
         }
-        var windows = new List<nint>();
-        EnumWindows((window, _) =>
+        var trees = new List<(nint Window, uint Thread)>();
+        var threads = new HashSet<uint>();
+        Native.EnumWindows((window, _) =>
         {
-            GetWindowThreadProcessId(window, out var process);
-            var name = new StringBuilder(128);
-            GetClassName(window, name, name.Capacity);
-            if (explorerProcesses.Contains(process) && name.ToString() == "CabinetWClass")
+            var thread = Native.GetWindowThreadProcessId(window, out var process);
+            if (thread == 0 || !explorerProcesses.Contains(process) || Native.ClassNameOf(window) is not ("CabinetWClass" or "ExploreWClass")) return true;
+            threads.Add(thread);
+            EnumChildWindows(window, (child, _) =>
             {
-                EnumChildWindows(window, (child, _) =>
-                {
-                    var childName = new StringBuilder(128);
-                    GetClassName(child, childName, childName.Capacity);
-                    if (childName.ToString() != "SysTreeView32") return true;
-                    GetWindowThreadProcessId(child, out var childProcess);
-                    if (!explorerProcesses.Contains(childProcess)) return true;
-                    windows.Add(child);
-                    return true;
-                }, 0);
-            }
+                var childThread = Native.GetWindowThreadProcessId(child, out var childProcess);
+                if (childThread == 0 || !explorerProcesses.Contains(childProcess) || Native.ClassNameOf(child) != "SysTreeView32") return true;
+                threads.Add(childThread);
+                trees.Add((child, childThread));
+                return true;
+            }, 0);
             return true;
         }, 0);
-        foreach (var window in windows) SendMessageTimeout(window, 0, 0, 0, 2, 100, out _);
+
+        foreach (var thread in _hooks.Keys.Where(thread => !threads.Contains(thread)).ToArray())
+        {
+            Native.UnhookWindowsHookEx(_hooks[thread]);
+            _hooks.Remove(thread);
+        }
+        Win32Exception? failure = null;
+        foreach (var thread in threads)
+        {
+            if (_hooks.ContainsKey(thread)) continue;
+            var hook = _install(thread);
+            if (hook == 0) failure ??= new Win32Exception(Marshal.GetLastWin32Error(), "Explorer gezinme kancası kurulamadı.");
+            else _hooks.Add(thread, hook);
+        }
+        foreach (var tree in trees)
+            if (_hooks.ContainsKey(tree.Thread)) SendNotifyMessage(tree.Window, 0, 0, 0);
+        if (failure is not null) { ReportHookError(failure); return; }
         _error = null;
     }
 
     [UnmanagedFunctionPointer(CallingConvention.Winapi, SetLastError = true)]
     private delegate nint InstallHook(uint thread);
-    private delegate bool EnumWindow(nint window, nint parameter);
-    [DllImport("user32.dll")] private static extern bool EnumWindows(EnumWindow callback, nint parameter);
-    [DllImport("user32.dll")] private static extern bool EnumChildWindows(nint window, EnumWindow callback, nint parameter);
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetClassName(nint window, StringBuilder name, int count);
-    [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(nint window, out uint process);
-    [DllImport("user32.dll")] private static extern nint SendMessageTimeout(nint window, uint message, nint wparam, nint lparam, uint flags, uint timeout, out nint result);
-    [DllImport("user32.dll")] private static extern bool UnhookWindowsHookEx(nint hook);
+    [DllImport("user32.dll")] private static extern bool EnumChildWindows(nint window, Native.EnumWindowsProc callback, nint parameter);
+    [DllImport("user32.dll", EntryPoint = "SendNotifyMessageW")] private static extern bool SendNotifyMessage(nint window, uint message, nint wparam, nint lparam);
 }

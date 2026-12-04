@@ -7,16 +7,32 @@ namespace WinForge.Core;
 /// <summary>Shares one low-level mouse hook. Subscribers must return quickly and queue UI work asynchronously.</summary>
 public static class MouseInputHook
 {
+    private const string NativeLibraryPath = @"native\WinForge.MouseInput.dll";
     private const int FirstMessage = Native.WM_MOUSEMOVE;
     private const int MessageCount = 15; // Through WM_MOUSEHWHEEL.
+    private const int FullscreenBit = 1 << (2 * MessageCount);
     private static readonly int ButtonReleaseMask = MessageBit(Native.WM_LBUTTONUP) | MessageBit(Native.WM_RBUTTONUP) |
         MessageBit(Native.WM_MBUTTONUP) | MessageBit(Native.WM_XBUTTONUP);
     private static readonly object Gate = new();
     private static MouseInputHookThread? _thread;
 
-    [DllImport(@"native\WinForge.MouseInput.dll", ExactSpelling = true, SetLastError = true)]
+    [DllImport(NativeLibraryPath, ExactSpelling = true, SetLastError = true)]
     [DefaultDllImportSearchPaths(DllImportSearchPath.AssemblyDirectory)]
     internal static extern IntPtr InstallMouseInputFilter(Native.LowLevelMouseProc callback, IntPtr mask);
+
+    [UnmanagedFunctionPointer(CallingConvention.Winapi)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private delegate bool RefreshHookProc(uint threadId);
+
+    [DllImport(NativeLibraryPath, ExactSpelling = true, SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.AssemblyDirectory)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool RunMouseInputMessageLoop(RefreshHookProc refreshHook);
+
+    [DllImport(NativeLibraryPath, ExactSpelling = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.AssemblyDirectory)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool WakeMouseInputMessageLoop(uint threadId);
 
     public static IDisposable Subscribe(Func<int, MSLLHOOKSTRUCT, bool> callback, params int[] messages) =>
         Subscribe(callback, allowFullscreen: false, messages);
@@ -72,17 +88,20 @@ public static class MouseInputHook
 
     private sealed class MouseInputHookThread
     {
-        private readonly TaskCompletionSource<Dispatcher> _ready = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource _ready = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly Native.LowLevelMouseProc _callback;
-        private volatile Action? _requestRefresh;
-        private int _messageMask;
+        private uint _threadId;
+        private int _pendingFullscreen = -1;
+        private int _refreshQueued;
+        private readonly int[] _pinnedMask = GC.AllocateArray<int>(1, pinned: true);
+        private ref int MessageMask => ref _pinnedMask[0];
         private int _normalMessages;
         private int _fullscreenMessages;
         private volatile Subscription[][] _routes = BuildRoutes([]);
         private Subscription[] _subscriptions = [];
         private IntPtr _hook;
         private int _stopping;
-        private bool _fullscreen;
+        private bool IsFullscreen => (Volatile.Read(ref MessageMask) & FullscreenBit) != 0;
         // Physical and injected presses have separate release pairs.
         private readonly Subscription?[] _pressedButtons = new Subscription?[10];
         private int _pressedCount;
@@ -97,7 +116,6 @@ public static class MouseInputHook
                 Name = "WinForge mouse hook",
                 Priority = ThreadPriority.AboveNormal
             };
-            thread.SetApartmentState(ApartmentState.STA);
             thread.Start();
             _ready.Task.GetAwaiter().GetResult();
         }
@@ -107,7 +125,7 @@ public static class MouseInputHook
             var subscription = new Subscription(this, callback, messages, allowFullscreen);
             _subscriptions = [subscription, .. _subscriptions]; // Match Windows' newest-first hook order.
             PublishRoutes();
-            if (allowFullscreen && _fullscreen) _requestRefresh?.Invoke();
+            RequestRefresh();
             return subscription;
         }
 
@@ -115,19 +133,20 @@ public static class MouseInputHook
         {
             _subscriptions = _subscriptions.Where(item => item != subscription).ToArray();
             PublishRoutes();
-            if (_subscriptions.Length == 0) _ready.Task.Result.BeginInvoke(StopIfIdle);
-            else if (_fullscreen && _fullscreenMessages == 0) _requestRefresh?.Invoke();
+            RequestRefresh();
         }
 
         private void StopIfIdle()
         {
-            lock (Gate)
+            // The foreground watcher's recovery tick will retry if registration is busy.
+            if (!Monitor.TryEnter(Gate)) return;
+            try
             {
                 if (_subscriptions.Length != 0 || _pressedCount != 0 || _thread != this) return;
                 _thread = null;
                 Volatile.Write(ref _stopping, 1);
-                _ready.Task.Result.BeginInvokeShutdown(DispatcherPriority.Send);
             }
+            finally { Monitor.Exit(Gate); }
         }
 
         private static Subscription[][] BuildRoutes(Subscription[] subscriptions)
@@ -153,69 +172,92 @@ public static class MouseInputHook
             }
             Volatile.Write(ref _normalMessages, normalMessages);
             Volatile.Write(ref _fullscreenMessages, fullscreenMessages);
-            PublishMessageMask();
+            // A release can clear a captured press even if its subscriber is gone.
+            var routes = (normalMessages | ButtonReleaseMask) | ((fullscreenMessages | ButtonReleaseMask) << MessageCount);
+            int previous;
+            do { previous = Volatile.Read(ref MessageMask); }
+            while (Interlocked.CompareExchange(ref MessageMask, routes | (previous & FullscreenBit), previous) != previous);
         }
 
-        private void PublishMessageMask()
+        private void RequestRefresh()
         {
-            var mask = _fullscreen ? _fullscreenMessages : _normalMessages;
-            // A release can clear a captured press even if its subscriber is gone.
-            Volatile.Write(ref _messageMask, mask | ButtonReleaseMask);
+            var threadId = Volatile.Read(ref _threadId);
+            if (threadId == 0 || Volatile.Read(ref _stopping) != 0 || Interlocked.Exchange(ref _refreshQueued, 1) != 0) return;
+            if (!WakeMouseInputMessageLoop(threadId)) Interlocked.Exchange(ref _refreshQueued, 0);
         }
 
         private unsafe void Run()
         {
-            // Keep the mask at a stable address until this thread has stopped
-            // pumping messages and the hook is removed, including failure paths.
-            fixed (int* mask = &_messageMask)
+            fixed (int* mask = _pinnedMask)
             {
                 Dispatcher? foregroundDispatcher = null;
                 try
                 {
-                    var dispatcher = Dispatcher.CurrentDispatcher;
                     var maskAddress = (IntPtr)mask;
-                    var foreground = ForegroundEvents.Start(fullscreen => dispatcher.InvokeAsync(() =>
+                    var foreground = ForegroundEvents.Start(fullscreen =>
                     {
-                        UpdateFullscreen(fullscreen);
-                        RefreshHook(maskAddress);
-                    }, DispatcherPriority.Input));
+                        Volatile.Write(ref _pendingFullscreen, fullscreen ? 1 : 0);
+                        RequestRefresh();
+                    });
                     foregroundDispatcher = foreground.Dispatcher;
-                    // The caller holds Gate until startup reports success or failure.
-                    _fullscreen = foreground.Fullscreen;
-                    PublishMessageMask();
-                    if (_fullscreen) PerformanceTrace.Record("input.mouse.fullscreen.entered", 0);
-                    RefreshHook(maskAddress, initial: true);
-                    _requestRefresh = () => dispatcher.InvokeAsync(() => RefreshHook(maskAddress), DispatcherPriority.Input);
-                    _ready.TrySetResult(dispatcher);
-                    Dispatcher.Run();
+                    Interlocked.CompareExchange(ref _pendingFullscreen, foreground.Fullscreen ? 1 : 0, -1);
+                    if (!RunMouseInputMessageLoop(threadId => RefreshOnHookThread(threadId, maskAddress)))
+                        throw new Win32Exception(Marshal.GetLastWin32Error());
                 }
-                catch (Exception error) { _ready.TrySetException(error); }
+                catch (Exception error)
+                {
+                    if (!_ready.TrySetException(error))
+                        PerformanceTrace.Record("input.mouse.loop.failed", 0, error.GetType().Name);
+                }
                 finally
                 {
                     Unhook();
-                    _requestRefresh = null;
+                    Volatile.Write(ref _threadId, 0);
                     foregroundDispatcher?.BeginInvokeShutdown(DispatcherPriority.Send);
                     GC.KeepAlive(_callback);
+                    lock (Gate) { if (_thread == this) _thread = null; }
                 }
+            }
+        }
+
+        private bool RefreshOnHookThread(uint threadId, IntPtr mask)
+        {
+            // Exceptions cannot cross the native message loop's callback boundary.
+            try
+            {
+                var initial = Volatile.Read(ref _threadId) == 0;
+                if (initial) Volatile.Write(ref _threadId, threadId);
+                Interlocked.Exchange(ref _refreshQueued, 0);
+                UpdateFullscreen(Volatile.Read(ref _pendingFullscreen) == 1);
+                RefreshHook(mask, initial);
+                if (initial) _ready.TrySetResult();
+                return Volatile.Read(ref _stopping) == 0;
+            }
+            catch (Exception error)
+            {
+                if (!_ready.TrySetException(error))
+                    PerformanceTrace.Record("input.mouse.refresh.failed", 0, error.GetType().Name);
+                return false;
             }
         }
 
         private void UpdateFullscreen(bool fullscreen)
         {
-            if (fullscreen == _fullscreen) return;
-            lock (Gate)
-            {
-                if (Volatile.Read(ref _stopping) != 0) return;
-                _fullscreen = fullscreen;
-                PublishMessageMask();
-            }
+            if (fullscreen == IsFullscreen || Volatile.Read(ref _stopping) != 0) return;
+            if (fullscreen) Interlocked.Or(ref MessageMask, FullscreenBit);
+            else Interlocked.And(ref MessageMask, ~FullscreenBit);
             PerformanceTrace.Record(fullscreen ? "input.mouse.fullscreen.entered" : "input.mouse.fullscreen.left", 0);
         }
 
         private void RefreshHook(IntPtr mask, bool initial = false)
         {
             if (Volatile.Read(ref _stopping) != 0) return;
-            if (_fullscreen && Volatile.Read(ref _fullscreenMessages) == 0)
+            if (_pressedCount == 0 && Volatile.Read(ref _normalMessages) == 0)
+            {
+                StopIfIdle();
+                return;
+            }
+            if (IsFullscreen && Volatile.Read(ref _fullscreenMessages) == 0)
             {
                 // Keep paired button releases flowing if a module consumed a press
                 // before the foreground application became fullscreen.
@@ -265,16 +307,13 @@ public static class MouseInputHook
                         _pressedCount--;
                         if ((owner.Messages & MessageBit(kind)) != 0 && !owner.Disposed)
                             Invoke(owner, kind, input);
-                        if (_pressedCount == 0)
-                        {
-                            if (Volatile.Read(ref _normalMessages) == 0) _ready.Task.Result.BeginInvoke(StopIfIdle);
-                            else if (_fullscreen) _requestRefresh?.Invoke();
-                        }
+                        if (_pressedCount == 0 && (Volatile.Read(ref _normalMessages) == 0 || IsFullscreen))
+                            RequestRefresh();
                         return new IntPtr(1);
                     }
                     foreach (var subscription in route)
                     {
-                        if (subscription.Disposed || (_fullscreen && !subscription.AllowFullscreen) || !Invoke(subscription, kind, input)) continue;
+                        if (subscription.Disposed || (IsFullscreen && !subscription.AllowFullscreen) || !Invoke(subscription, kind, input)) continue;
                         if (!isRelease && button >= 0)
                         {
                             _pressedButtons[button] = subscription;

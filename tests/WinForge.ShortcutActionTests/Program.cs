@@ -1,3 +1,4 @@
+using System.Reflection;
 using System.Text.Json;
 using System.Runtime.InteropServices;
 using System.Windows.Threading;
@@ -135,8 +136,14 @@ internal static class Program
                 Reject(() => ActionMouseBindings.Register(key, () => { }));
                 Check(!ActionMouseBindings.ProcessInput(0x201, default, 7), "Extra modifier does not trigger mouse binding");
                 Check(!ActionMouseBindings.ProcessInput(0x201, new MSLLHOOKSTRUCT { flags = 1 }, 3), "Injected mouse ignored");
-                Check(ActionMouseBindings.ProcessInput(0x201, default, 3), "Matched mouse down consumed");
-                Check(ActionMouseBindings.ProcessInput(0x202, default, 0), "Paired up consumed after modifiers released");
+                var registrationGate = typeof(ActionMouseBindings).GetField("Gate", BindingFlags.Static | BindingFlags.NonPublic)!.GetValue(null)!;
+                lock (registrationGate)
+                {
+                    var press = Task.Run(() => ActionMouseBindings.ProcessInput(0x201, default, 3));
+                    Check(press.Wait(TimeSpan.FromMilliseconds(750)) && press.Result,
+                        "A matching mouse shortcut runs while shortcut registration is locked");
+                }
+                Check(!ActionMouseBindings.ProcessInput(0x202, default, 0), "The shortcut handler only handles the press; the shared hook owns its release");
                 Pump(); Check(hits == 1, "Mouse action dispatched once");
             }
             Check(!ActionMouseBindings.ProcessInput(0x201, default, 3), "Disposed mouse shortcut released");

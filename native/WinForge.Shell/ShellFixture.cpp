@@ -33,6 +33,11 @@ static WrapGrid FindOverflowGrid(DependencyObject const& parent) {
 }
 static HWND parentWindow{};
 static LRESULT CALLBACK FixtureProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
+    if (message == WM_USER + 12) {
+        ReplyMessage(1);
+        Sleep(3000);
+        return 0;
+    }
     if (message == WM_USER + 1) return static_cast<LRESULT>(fixture.Width());
     if (message == WM_USER + 2) { bindingSource.Value(static_cast<double>(wParam)); return 1; }
     if (message == WM_USER + 7) return static_cast<LRESULT>(widthTarget.Width().Value);
